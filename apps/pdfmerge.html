@@ -1219,8 +1219,8 @@
                </span>`;
 
           return `
-            <article
-              data-uid="${page.uid}"
+        <article
+          data-uid="${page.uid}"
               data-index="${index}"
               draggable="true"
               class="page-card group relative flex flex-col rounded-xl border-2 overflow-hidden cursor-pointer select-none ${cardStateClasses}"
@@ -1308,20 +1308,6 @@
           `;
         })
         .join('');
-    }
-
-    /**
-     * Update selection counts and Export button state
-     */
-    function updateSummaryControls() {
-      const total = state.pages.length;
-      const selectedCount = state.pages.filter((p) => p.selected).length;
-
-      if (dom.selectedCountBadge) {
-        dom.selectedCountBadge.textContent = selectedCount;
-      }
-      dom.exportBtn.disabled = selectedCount === 0;
-      dom.selectionSummaryText.textContent = `Vybráno ${selectedCount} z ${total} ${total === 1 ? 'stránky' : total < 5 ? 'stránek' : 'stránek'}`;
     }
 
     /**
