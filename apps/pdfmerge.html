@@ -1,0 +1,1560 @@
+<!--
+  PLÁN APLIKACE — PDF Spojovač
+  ============================================================================
+  1. Architektura a uzly (Nodes):
+     - [Uzel: Nahrávač souborů] (#dropZone, #pdfFileInput, handleFilesUpload, parsePdfDocument)
+       -> Načítá více PDF souborů lokálně v prohlížeči, ověřuje hlavičku %PDF-, řeší
+          šifrování/omezení i záložní vykreslení přes PDF.js a přiřazuje barevné štítky.
+     - [Uzel: Správce dokumentů] (state.documents, #loadedFilesList, removeDocument)
+       -> Udržuje načtené PDF dokumenty, zobrazuje počty stránek a umožňuje odebrání
+          celého souboru včetně jeho stránek.
+     - [Uzel: Sestava a řazení stránek] (state.pages, #pagesGrid, renderGrid, reorderPages, movePageByOffset)
+       -> Sjednocený seznam stránek z více PDF i vložených prázdných stránek; podporuje
+          přetahování (drag-and-drop), posun vlevo/vpravo a vkládání/mazání prázdných stránek.
+     - [Uzel: Výběr a rozsah stránek] (#selectAllBtn, #deselectAllBtn, #invertSelectionBtn, #pageRangeInput)
+       -> Přepíná výběr jednotlivých karet, hromadné akce a obousměrně synchronizuje
+          kompaktní zápis rozsahu stránek (např. 1-4, 7, 9-12).
+     - [Uzel: Exportér PDF] (#exportFilename, #exportBtn, exportSelectedPagesToPdf)
+       -> Sestaví výsledné PDF pomocí pdf-lib z vybraných stránek v aktuálním pořadí
+          (včetně prázdných stránek a náhradního vykreslení u problematických PDF) a stáhne ho.
+
+  2. Fáze realizace:
+     - Fáze 1: Lokální nahrávání PDF, náhledy přes PDF.js a výběr stránek.
+     - Fáze 2: Spojování více PDF, řazení, výběr podle rozsahu a export přes pdf-lib.
+     - Fáze 3: Vkládání/odstraňování prázdných stránek, oprava tlačítek na kartách a české UI.
+     - Fáze 4: Odolnost vůči zaheslování/omezením a spolehlivý export přestavěných stránek.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Spojovač</title>
+
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- pdf-lib via jsDelivr -->
+  <script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+
+  <!-- PDF.js via cdnjs -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+          },
+        },
+      },
+    };
+  </script>
+
+  <style>
+    /* Custom subtle scrollbar & drag-and-drop drop indicators */
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+    }
+
+    .page-card {
+      transition: transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
+    }
+
+    .page-card.dragging {
+      opacity: 0.45;
+      transform: scale(0.97);
+    }
+
+    .page-card.drop-before {
+      box-shadow: -4px 0 0 0 #2563eb, 0 4px 12px rgba(0, 0, 0, 0.08);
+    }
+
+    .page-card.drop-after {
+      box-shadow: 4px 0 0 0 #2563eb, 0 4px 12px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Spinner animation */
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    .animate-spin-fast {
+      animation: spin 0.75s linear infinite;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col">
+
+  <!-- Horní lišta -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm shrink-0">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-lg font-bold text-slate-900 leading-tight">PDF Spojovač</h1>
+          <p class="text-xs text-slate-500">100% lokálně v prohlížeči — vaše soubory nikam neodesíláme</p>
+        </div>
+      </div>
+
+      <!-- Ovládání exportu -->
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex items-center">
+          <input
+            id="exportFilename"
+            type="text"
+            value="spojeny-dokument"
+            aria-label="Název exportovaného souboru"
+            placeholder="Název souboru"
+            class="w-40 sm:w-48 pl-3 pr-10 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+          />
+          <span class="absolute right-2.5 text-xs font-medium text-slate-400 pointer-events-none">.pdf</span>
+        </div>
+
+        <button
+          id="exportBtn"
+          type="button"
+          disabled
+          class="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg shadow-sm hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed transition-colors"
+        >
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+          </svg>
+          <span>Exportovat PDF (<span id="selectedCountBadge">0</span>)</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Hlavní pracovní plocha -->
+  <main class="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex-1 space-y-6">
+
+    <!-- Stavový / chybový banner -->
+    <div id="statusBanner" class="hidden rounded-xl border px-4 py-3 text-sm flex items-start justify-between gap-3 shadow-sm" role="status">
+      <div class="flex items-start gap-2.5">
+        <span id="statusIcon" class="mt-0.5 shrink-0"></span>
+        <div id="statusMessage" class="leading-relaxed"></div>
+      </div>
+      <button id="dismissStatusBtn" type="button" aria-label="Skrýt oznámení" class="text-current opacity-60 hover:opacity-100 p-0.5">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- Krok 1: Nahrávací zóna a načtené soubory -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <!-- Zóna pro přetažení souborů -->
+      <div class="lg:col-span-5">
+        <label
+          id="dropZone"
+          for="pdfFileInput"
+          class="flex flex-col items-center justify-center w-full h-full min-h-[168px] p-6 border-2 border-dashed border-slate-300 rounded-2xl bg-white hover:border-blue-500 hover:bg-blue-50/40 transition-colors cursor-pointer text-center group"
+        >
+          <div class="w-11 h-11 rounded-full bg-blue-50 text-blue-600 group-hover:bg-blue-100 flex items-center justify-center mb-3 transition-colors">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
+            </svg>
+          </div>
+          <p class="text-sm font-semibold text-slate-800">
+            Přetáhněte PDF soubory sem nebo <span class="text-blue-600 underline">vyberte ze zařízení</span>
+          </p>
+          <p class="text-xs text-slate-500 mt-1">
+            Vyberte jeden nebo více souborů <code class="font-mono text-slate-600">.pdf</code> ke spojení a úpravě
+          </p>
+          <input
+            id="pdfFileInput"
+            type="file"
+            accept="application/pdf"
+            multiple
+            class="sr-only"
+          />
+        </label>
+      </div>
+
+      <!-- Seznam načtených souborů -->
+      <div class="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between shadow-sm">
+        <div>
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="text-sm font-semibold text-slate-800 flex items-center gap-2">
+              Načtené PDF soubory
+              <span id="fileCountPill" class="px-2 py-0.5 text-xs font-medium bg-slate-100 text-slate-600 rounded-full">0</span>
+            </h2>
+            <span id="loadingIndicator" class="hidden inline-flex items-center gap-1.5 text-xs font-medium text-blue-600">
+              <span class="w-3.5 h-3.5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin-fast"></span>
+              Zpracovávám PDF...
+            </span>
+          </div>
+
+          <div id="loadedFilesEmpty" class="py-8 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
+            Zatím nejsou načteny žádné PDF soubory. Přidejte je vlevo.
+          </div>
+
+          <ul id="loadedFilesList" class="space-y-2 max-h-40 overflow-y-auto pr-1"></ul>
+        </div>
+
+        <div class="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+          <span>Každý soubor má vlastní barevný štítek</span>
+          <span id="totalPagesSummary">Celkem 0 stránek</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel nástrojů pro výběr a řazení -->
+    <section id="toolbarSection" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3 lg:space-y-0 lg:flex lg:items-center lg:justify-between gap-4">
+      <!-- Rychlé akce výběru a vkládání -->
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-semibold uppercase tracking-wider text-slate-400 mr-1">Akce:</span>
+        <button
+          id="addBlankPageBtn"
+          type="button"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors"
+        >
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
+          </svg>
+          <span>Přidat prázdnou stránku</span>
+        </button>
+
+        <span id="selectionActionsGroup" class="hidden flex-wrap items-center gap-2">
+          <span class="h-4 w-px bg-slate-200 mx-0.5 hidden sm:inline-block"></span>
+          <button
+            id="selectAllBtn"
+            type="button"
+            class="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+          >
+            Vybrat vše
+          </button>
+          <button
+            id="deselectAllBtn"
+            type="button"
+            class="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+          >
+            Zrušit výběr
+          </button>
+          <button
+            id="invertSelectionBtn"
+            type="button"
+            class="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+          >
+            Invertovat výběr
+          </button>
+        </span>
+      </div>
+
+      <!-- Výběr podle rozsahu stránek -->
+      <form id="rangeForm" class="hidden flex-wrap items-center gap-2">
+        <label for="pageRangeInput" class="text-xs font-medium text-slate-600">Rozsah stránek:</label>
+        <input
+          id="pageRangeInput"
+          type="text"
+          placeholder="např. 1-3, 5, 8-10"
+          class="w-40 sm:w-48 px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+        />
+        <button
+          type="submit"
+          class="px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors"
+        >
+          Použít rozsah
+        </button>
+      </form>
+    </section>
+
+    <!-- Vizuální mřížka stránek -->
+    <section aria-label="Mřížka stránek PDF">
+      <div id="emptyGridPlaceholder" class="bg-white border border-slate-200 rounded-2xl py-16 px-6 text-center shadow-sm">
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mb-4">
+          <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+          </svg>
+        </div>
+        <h3 class="text-base font-semibold text-slate-800">Pracovní plocha stránek je prázdná</h3>
+        <p class="text-sm text-slate-500 max-w-md mx-auto mt-1">
+          Nahrajte výše jeden nebo více PDF souborů nebo klikněte na <span class="font-medium text-slate-700">Přidat prázdnou stránku</span>. Všechny stránky se zobrazí zde pro změnu pořadí a výběr stránek k exportu.
+        </p>
+      </div>
+
+      <!-- Nápověda nad mřížkou stránek -->
+      <div id="gridHeaderBar" class="hidden flex items-center justify-between mb-3 px-1">
+        <p class="text-xs text-slate-500">
+          Přetáhněte karty myší nebo použijte tlačítka <span class="font-medium text-slate-700">&larr; / &rarr;</span> pro změnu pořadí. Kliknutím na kartu přepnete výběr.
+        </p>
+        <p id="selectionSummaryText" class="text-xs font-semibold text-slate-700"></p>
+      </div>
+
+      <div
+        id="pagesGrid"
+        class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4"
+      ></div>
+    </section>
+  </main>
+
+  <script>
+    /**
+     * Format selected 1-based page numbers into compact ranges (e.g. "1-4, 7, 9-12")
+     */
+    function formatSelectionRangeString(selectedPageNumbers) {
+      if (!Array.isArray(selectedPageNumbers) || selectedPageNumbers.length === 0) {
+        return '';
+      }
+
+      const sorted = [...selectedPageNumbers]
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n > 0)
+        .sort((a, b) => a - b);
+
+      if (sorted.length === 0) return '';
+
+      const ranges = [];
+      let start = sorted[0];
+      let prev = sorted[0];
+
+      for (let i = 1; i < sorted.length; i++) {
+        const curr = sorted[i];
+        if (curr === prev) continue;
+        if (curr === prev + 1) {
+          prev = curr;
+        } else {
+          ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+          start = curr;
+          prev = curr;
+        }
+      }
+
+      ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+      return ranges.join(', ');
+    }
+
+    /**
+     * Sync the range input value with the current page selection unless user is actively typing
+     */
+    function syncRangeInputWithSelection() {
+      if (!dom.pageRangeInput) return;
+      if (document.activeElement === dom.pageRangeInput) return;
+
+      const selectedNums = [];
+      state.pages.forEach((page, idx) => {
+        if (page.selected) {
+          selectedNums.push(idx + 1);
+        }
+      });
+
+      dom.pageRangeInput.value = formatSelectionRangeString(selectedNums);
+    }
+
+    /**
+     * Update selection counts and Export button state
+     */
+    function updateSummaryControls() {
+      const total = state.pages.length;
+      const selectedCount = state.pages.filter((p) => p.selected).length;
+
+      if (dom.selectedCountBadge) {
+        dom.selectedCountBadge.textContent = selectedCount;
+      }
+      dom.exportBtn.disabled = selectedCount === 0;
+      dom.selectionSummaryText.textContent = `Vybráno ${selectedCount} z ${total} ${total === 1 ? 'stránky' : total < 5 ? 'stránek' : 'stránek'}`;
+      syncRangeInputWithSelection();
+    }
+
+    /**
+     * Default blank page dimensions (A4 in PDF points: 595.28 x 841.89)
+     */
+    const DEFAULT_BLANK_DIMENSIONS = {
+      width: 595.28,
+      height: 841.89,
+      label: 'A4 (210 × 297 mm)',
+    };
+
+    /**
+     * Distinct color palette assigned round-robin to loaded PDF documents
+     */
+    const DOC_BADGE_COLORS = [
+      { bg: 'bg-blue-100', text: 'text-blue-800', border: 'border-blue-200', dot: 'bg-blue-600' },
+      { bg: 'bg-emerald-100', text: 'text-emerald-800', border: 'border-emerald-200', dot: 'bg-emerald-600' },
+      { bg: 'bg-amber-100', text: 'text-amber-800', border: 'border-amber-200', dot: 'bg-amber-600' },
+      { bg: 'bg-purple-100', text: 'text-purple-800', border: 'border-purple-200', dot: 'bg-purple-600' },
+      { bg: 'bg-rose-100', text: 'text-rose-800', border: 'border-rose-200', dot: 'bg-rose-600' },
+      { bg: 'bg-cyan-100', text: 'text-cyan-800', border: 'border-cyan-200', dot: 'bg-cyan-600' },
+      { bg: 'bg-indigo-100', text: 'text-indigo-800', border: 'border-indigo-200', dot: 'bg-indigo-600' },
+      { bg: 'bg-orange-100', text: 'text-orange-800', border: 'border-orange-200', dot: 'bg-orange-600' },
+    ];
+
+    /**
+     * Application State
+     * - documents: Map<docId, { id, name, label, color, pageCount, pdfLibDoc, pdfJsDoc }>
+     * - pages: Array<{
+     *     uid,
+     *     type: 'pdf' | 'blank',
+     *     docId?: string,
+     *     sourcePageIndex?: number,
+     *     selected: boolean,
+     *     thumbnailDataUrl?: string | null,
+     *     blankWidth?: number,
+     *     blankHeight?: number,
+     *     blankSizeLabel?: string
+     *   }>
+     */
+    const state = {
+      documents: new Map(),
+      pages: [],
+      nextDocIndex: 0,
+      draggedUid: null,
+      dropTargetUid: null,
+      dropPosition: null, // 'before' | 'after'
+    };
+
+    // DOM Element References
+    const dom = {
+      dropZone: document.getElementById('dropZone'),
+      pdfFileInput: document.getElementById('pdfFileInput'),
+      loadedFilesList: document.getElementById('loadedFilesList'),
+      loadedFilesEmpty: document.getElementById('loadedFilesEmpty'),
+      fileCountPill: document.getElementById('fileCountPill'),
+      totalPagesSummary: document.getElementById('totalPagesSummary'),
+      loadingIndicator: document.getElementById('loadingIndicator'),
+      toolbarSection: document.getElementById('toolbarSection'),
+      addBlankPageBtn: document.getElementById('addBlankPageBtn'),
+      selectionActionsGroup: document.getElementById('selectionActionsGroup'),
+      selectAllBtn: document.getElementById('selectAllBtn'),
+      deselectAllBtn: document.getElementById('deselectAllBtn'),
+      invertSelectionBtn: document.getElementById('invertSelectionBtn'),
+      rangeForm: document.getElementById('rangeForm'),
+      pageRangeInput: document.getElementById('pageRangeInput'),
+      emptyGridPlaceholder: document.getElementById('emptyGridPlaceholder'),
+      gridHeaderBar: document.getElementById('gridHeaderBar'),
+      selectionSummaryText: document.getElementById('selectionSummaryText'),
+      pagesGrid: document.getElementById('pagesGrid'),
+      exportFilename: document.getElementById('exportFilename'),
+      exportBtn: document.getElementById('exportBtn'),
+      selectedCountBadge: document.getElementById('selectedCountBadge'),
+      statusBanner: document.getElementById('statusBanner'),
+      statusIcon: document.getElementById('statusIcon'),
+      statusMessage: document.getElementById('statusMessage'),
+      dismissStatusBtn: document.getElementById('dismissStatusBtn'),
+    };
+
+    /**
+     * Display a non-blocking status/error banner
+     */
+    function showStatus(type, message) {
+      const styles = {
+        error: 'bg-red-50 border-red-200 text-red-800',
+        success: 'bg-emerald-50 border-emerald-200 text-emerald-800',
+        info: 'bg-blue-50 border-blue-200 text-blue-800',
+      };
+
+      const icons = {
+        error: `<svg class="w-5 h-5 text-red-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`,
+        success: `<svg class="w-5 h-5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`,
+        info: `<svg class="w-5 h-5 text-blue-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`,
+      };
+
+      dom.statusBanner.className = `rounded-xl border px-4 py-3 text-sm flex items-start justify-between gap-3 shadow-sm ${styles[type] || styles.info}`;
+      dom.statusIcon.innerHTML = icons[type] || icons.info;
+      dom.statusMessage.textContent = message;
+      dom.statusBanner.classList.remove('hidden');
+    }
+
+    function hideStatus() {
+      dom.statusBanner.classList.add('hidden');
+    }
+
+    /**
+     * Format byte size into human-readable string
+     */
+    function formatFileSize(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    /**
+     * Generate a short letter badge label (A, B, C... Z, AA, AB...)
+     */
+    function getDocLabel(index) {
+      let label = '';
+      let n = index;
+      while (n >= 0) {
+        label = String.fromCharCode((n % 26) + 65) + label;
+        n = Math.floor(n / 26) - 1;
+      }
+      return `PDF ${label}`;
+    }
+
+    /**
+     * Render a single page thumbnail using PDF.js and return a data URL
+     */
+    async function renderPageThumbnail(pdfJsDoc, pageNumber) {
+      const page = await pdfJsDoc.getPage(pageNumber);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const targetWidth = 300;
+      const scale = Math.min(1.5, Math.max(0.35, targetWidth / baseViewport.width));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+
+      // White page background
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvasContext: ctx,
+        viewport,
+      }).promise;
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+
+      // Free canvas memory
+      canvas.width = 0;
+      canvas.height = 0;
+
+      return dataUrl;
+    }
+
+    /**
+     * Load a PDF document with fallbacks for modern/quirky PDFs
+     */
+    async function parsePdfDocument(file, arrayBuffer) {
+      const pdfLibBuffer = arrayBuffer.slice(0);
+      const pdfJsBuffer = arrayBuffer.slice(0);
+
+      let pdfLibDoc = null;
+      let pdfLibError = null;
+      let openedWithEmptyPasswordOrIgnoreEnc = false;
+
+      try {
+        pdfLibDoc = await PDFLib.PDFDocument.load(pdfLibBuffer, {
+          ignoreEncryption: false,
+          updateMetadata: false,
+        });
+      } catch (libErr) {
+        pdfLibError = libErr;
+        if (libErr && /encrypt|password/i.test(libErr.message || '')) {
+          try {
+            pdfLibDoc = await PDFLib.PDFDocument.load(arrayBuffer.slice(0), {
+              ignoreEncryption: true,
+              updateMetadata: false,
+            });
+            openedWithEmptyPasswordOrIgnoreEnc = true;
+          } catch (_) {
+            // Fall through to PDF.js attempt with empty password
+          }
+        }
+      }
+
+      let pdfJsDoc = null;
+      let pdfJsError = null;
+
+      try {
+        const loadingTask = pdfjsLib.getDocument({
+          data: pdfJsBuffer,
+          password: '',
+          stopAtErrors: false,
+          isEvalSupported: false,
+        });
+        pdfJsDoc = await loadingTask.promise;
+      } catch (jsErr) {
+        pdfJsError = jsErr;
+        if (jsErr && jsErr.name === 'PasswordException' && !pdfLibDoc) {
+          throw new Error(`Soubor „${file.name}“ vyžaduje uživatelské heslo.`);
+        }
+      }
+
+      // If pdf-lib failed (e.g. newer PDF revision / XRef quirk) or opened via ignoreEncryption
+      // where copyPages would drop encrypted/unsupported streams, reconstruct via PDF.js
+      if ((!pdfLibDoc || openedWithEmptyPasswordOrIgnoreEnc) && pdfJsDoc) {
+        try {
+          const rebuiltPdf = await PDFLib.PDFDocument.create();
+          const numPages = pdfJsDoc.numPages || 0;
+
+          for (let pageNum = 1; pageNum <= numPages; pageNum++) {
+            const jsPage = await pdfJsDoc.getPage(pageNum);
+            const viewport = jsPage.getViewport({ scale: 1 });
+            const targetWidth = 1400;
+            const renderScale = Math.min(2.0, Math.max(1.0, targetWidth / viewport.width));
+            const highResViewport = jsPage.getViewport({ scale: renderScale });
+
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d', { alpha: false });
+            canvas.width = Math.max(1, Math.floor(highResViewport.width));
+            canvas.height = Math.max(1, Math.floor(highResViewport.height));
+
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            await jsPage.render({
+              canvasContext: ctx,
+              viewport: highResViewport,
+            }).promise;
+
+            const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            const base64Data = jpgDataUrl.split(',')[1] || '';
+            const binaryStr = atob(base64Data);
+            const jpgBytes = new Uint8Array(binaryStr.length);
+            for (let b = 0; b < binaryStr.length; b++) {
+              jpgBytes[b] = binaryStr.charCodeAt(b);
+            }
+
+            const embeddedImg = await rebuiltPdf.embedJpg(jpgBytes);
+            const pdfPage = rebuiltPdf.addPage([viewport.width, viewport.height]);
+            pdfPage.drawImage(embeddedImg, {
+              x: 0,
+              y: 0,
+              width: viewport.width,
+              height: viewport.height,
+            });
+
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+
+          pdfLibDoc = rebuiltPdf;
+          openedWithEmptyPasswordOrIgnoreEnc = true;
+        } catch (rebuildErr) {
+          console.warn('Fallback rebuild from PDF.js failed:', rebuildErr);
+        }
+      }
+
+      // If PDF.js failed but pdf-lib succeeded, still allow loading & exporting
+      if (!pdfJsDoc && pdfLibDoc) {
+        return {
+          pdfLibDoc,
+          pdfJsDoc: null,
+          rebuiltFallback: openedWithEmptyPasswordOrIgnoreEnc,
+        };
+      }
+
+      if (!pdfLibDoc) {
+        const detail =
+          (pdfLibError && pdfLibError.message) ||
+          (pdfJsError && pdfJsError.message) ||
+          'Neplatná nebo nepodporovaná struktura PDF.';
+        throw new Error(`Soubor „${file.name}“ se nepodařilo načíst (${detail}).`);
+      }
+
+      return {
+        pdfLibDoc,
+        pdfJsDoc,
+        rebuiltFallback: openedWithEmptyPasswordOrIgnoreEnc || Boolean(pdfLibError),
+      };
+    }
+
+    /**
+     * Load one or more File objects into state and render their page thumbnails
+     */
+    async function handleFilesUpload(fileList) {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+
+      hideStatus();
+      dom.loadingIndicator.classList.remove('hidden');
+
+      const errors = [];
+      let loadedDocsCount = 0;
+      let fallbackDocsCount = 0;
+
+      for (const file of files) {
+        const headerSlice = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
+        const headerText = new TextDecoder('latin1').decode(headerSlice);
+        const hasPdfHeader = headerText.includes('%PDF-');
+        const isPdfNameOrMime =
+          file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+
+        if (!isPdfNameOrMime && !hasPdfHeader) {
+          errors.push(`Soubor „${file.name}“ není platný PDF soubor.`);
+          continue;
+        }
+
+        try {
+          const arrayBuffer = await file.arrayBuffer();
+          if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+            throw new Error(`Soubor „${file.name}“ je prázdný.`);
+          }
+
+          const { pdfLibDoc, pdfJsDoc, rebuiltFallback } = await parsePdfDocument(
+            file,
+            arrayBuffer
+          );
+
+          const pageCount = pdfLibDoc.getPageCount();
+          if (pageCount === 0) {
+            throw new Error(`Soubor „${file.name}“ neobsahuje žádné stránky.`);
+          }
+
+          const docIndex = state.nextDocIndex++;
+          const docId = `doc_${Date.now()}_${docIndex}`;
+          const color = DOC_BADGE_COLORS[docIndex % DOC_BADGE_COLORS.length];
+          const label = getDocLabel(docIndex);
+
+          const docEntry = {
+            id: docId,
+            name: file.name,
+            label,
+            color,
+            pageCount,
+            pdfLibDoc,
+            pdfJsDoc,
+          };
+
+          state.documents.set(docId, docEntry);
+
+          // Create page entries immediately with placeholder thumbnail
+          const newPages = [];
+          for (let i = 0; i < pageCount; i++) {
+            const pageObj = {
+              uid: `${docId}_p_${i}_${Math.random().toString(36).slice(2, 7)}`,
+              type: 'pdf',
+              docId,
+              sourcePageIndex: i, // 0-based index inside source PDF
+              selected: true,
+              thumbnailDataUrl: null,
+            };
+            state.pages.push(pageObj);
+            newPages.push(pageObj);
+          }
+
+          renderAll();
+
+          // Render thumbnails sequentially if PDF.js document is available
+          if (pdfJsDoc) {
+            for (const pageObj of newPages) {
+              // Check if document wasn't removed while still rendering
+              if (!state.documents.has(docId)) break;
+              try {
+                pageObj.thumbnailDataUrl = await renderPageThumbnail(
+                  pdfJsDoc,
+                  pageObj.sourcePageIndex + 1
+                );
+                updateSingleCardThumbnail(pageObj.uid, pageObj.thumbnailDataUrl);
+              } catch (thumbErr) {
+                console.warn('Thumbnail render error:', thumbErr);
+              }
+            }
+          }
+
+          loadedDocsCount++;
+          if (rebuiltFallback) fallbackDocsCount++;
+        } catch (err) {
+          errors.push(err.message || `Nepodařilo se načíst soubor „${file.name}“.`);
+        }
+      }
+
+      dom.loadingIndicator.classList.add('hidden');
+      dom.pdfFileInput.value = '';
+      renderAll();
+
+      if (errors.length > 0) {
+        showStatus('error', errors.join(' '));
+      } else if (loadedDocsCount > 0) {
+        const fallbackNote =
+          fallbackDocsCount > 0
+            ? ' U některého souboru byl použit náhradní převod pro kompatibilitu exportu.'
+            : '';
+        showStatus(
+          'success',
+          `Načteno ${loadedDocsCount} PDF ${loadedDocsCount === 1 ? 'soubor' : loadedDocsCount < 5 ? 'soubory' : 'souborů'}.${fallbackNote} Uspořádejte nebo vyberte stránky níže a klikněte na Exportovat PDF.`
+        );
+      }
+    }
+
+    /**
+     * Remove a loaded PDF document and all of its pages from the workspace
+     */
+    function removeDocument(docId) {
+      const doc = state.documents.get(docId);
+      if (!doc) return;
+
+      if (doc.pdfJsDoc && typeof doc.pdfJsDoc.destroy === 'function') {
+        doc.pdfJsDoc.destroy().catch(() => {});
+      }
+
+      state.documents.delete(docId);
+      state.pages = state.pages.filter((p) => p.type === 'blank' || p.docId !== docId);
+      renderAll();
+    }
+
+    /**
+     * Resolve dimensions for a new blank page based on a reference page or default A4
+     */
+    function resolveBlankPageDimensions(referencePage) {
+      if (referencePage) {
+        if (referencePage.type === 'blank' && referencePage.blankWidth && referencePage.blankHeight) {
+          return {
+            width: referencePage.blankWidth,
+            height: referencePage.blankHeight,
+            label: referencePage.blankSizeLabel || `${Math.round(referencePage.blankWidth)} × ${Math.round(referencePage.blankHeight)} pt`,
+          };
+        }
+
+        if (referencePage.type === 'pdf') {
+          const doc = state.documents.get(referencePage.docId);
+          if (doc && doc.pdfLibDoc) {
+            try {
+              const srcPage = doc.pdfLibDoc.getPage(referencePage.sourcePageIndex);
+              const { width, height } = srcPage.getSize();
+              const isA4 = Math.abs(width - 595.28) < 2 && Math.abs(height - 841.89) < 2;
+              const isLetter = Math.abs(width - 612) < 2 && Math.abs(height - 792) < 2;
+              const label = isA4
+                ? 'A4 (Shodné)'
+                : isLetter
+                ? 'Letter (Shodné)'
+                : `${Math.round(width)} × ${Math.round(height)} pt`;
+              return { width, height, label };
+            } catch (_) {
+              // Fallback to default A4 if page size read fails
+            }
+          }
+        }
+      }
+
+      return { ...DEFAULT_BLANK_DIMENSIONS };
+    }
+
+    /**
+     * Add a blank page either at the end of the grid or directly after insertAfterIndex
+     */
+    function addBlankPage(insertAfterIndex = null) {
+      const parsedAfter =
+        insertAfterIndex !== null && insertAfterIndex !== undefined
+          ? parseInt(insertAfterIndex, 10)
+          : null;
+
+      const hasValidInsertIndex =
+        parsedAfter !== null &&
+        Number.isInteger(parsedAfter) &&
+        parsedAfter >= 0 &&
+        parsedAfter < state.pages.length;
+
+      const refIndex = hasValidInsertIndex ? parsedAfter : state.pages.length - 1;
+      const referencePage = refIndex >= 0 ? state.pages[refIndex] : null;
+      const dims = resolveBlankPageDimensions(referencePage);
+
+      const blankPage = {
+        uid: `blank_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        type: 'blank',
+        selected: true,
+        blankWidth: dims.width,
+        blankHeight: dims.height,
+        blankSizeLabel: dims.label,
+      };
+
+      if (hasValidInsertIndex) {
+        state.pages.splice(parsedAfter + 1, 0, blankPage);
+      } else {
+        state.pages.push(blankPage);
+      }
+
+      renderAll();
+    }
+
+    /**
+     * Remove an individual blank page by its uid
+     */
+    function removeBlankPage(uid) {
+      if (!uid) return;
+      state.pages = state.pages.filter((p) => p.uid !== uid);
+      renderAll();
+    }
+
+    /**
+     * Update only the thumbnail image on an existing card without full re-render
+     */
+    function updateSingleCardThumbnail(uid, dataUrl) {
+      const card = dom.pagesGrid.querySelector(`[data-uid="${uid}"]`);
+      if (!card || !dataUrl) return;
+      const thumbContainer = card.querySelector('.thumb-slot');
+      if (thumbContainer) {
+        thumbContainer.innerHTML = `<img src="${dataUrl}" alt="Náhled stránky" class="w-full h-full object-contain select-none pointer-events-none" />`;
+      }
+    }
+
+    /**
+     * Toggle selection state of a specific page by uid
+     */
+    function togglePageSelection(uid) {
+      const page = state.pages.find((p) => p.uid === uid);
+      if (!page) return;
+      page.selected = !page.selected;
+      renderGrid();
+      updateSummaryControls();
+    }
+
+    /**
+     * Move a page left (-1) or right (+1) in the unified grid
+     */
+    function movePageByOffset(index, offset) {
+      const idx = parseInt(index, 10);
+      const delta = parseInt(offset, 10);
+      if (!Number.isInteger(idx) || !Number.isInteger(delta)) return;
+
+      const targetIndex = idx + delta;
+      if (idx < 0 || idx >= state.pages.length) return;
+      if (targetIndex < 0 || targetIndex >= state.pages.length) return;
+
+      const [moved] = state.pages.splice(idx, 1);
+      state.pages.splice(targetIndex, 0, moved);
+      renderGrid();
+      updateSummaryControls();
+    }
+
+    /**
+     * Reorder page from draggedUid to dropTargetUid ('before' or 'after')
+     */
+    function reorderPages(draggedUid, targetUid, position) {
+      if (!draggedUid || !targetUid || draggedUid === targetUid) return;
+
+      const fromIndex = state.pages.findIndex((p) => p.uid === draggedUid);
+      if (fromIndex === -1) return;
+
+      const [movedItem] = state.pages.splice(fromIndex, 1);
+      let toIndex = state.pages.findIndex((p) => p.uid === targetUid);
+      if (toIndex === -1) {
+        state.pages.push(movedItem);
+      } else {
+        if (position === 'after') toIndex += 1;
+        state.pages.splice(toIndex, 0, movedItem);
+      }
+
+      renderGrid();
+      updateSummaryControls();
+    }
+
+    /**
+     * Parse 1-based page range string (e.g., "1-3, 5, 8-10") and select matching grid pages
+     */
+    function applyPageRangeSelection(rangeStr) {
+      const total = state.pages.length;
+      if (total === 0) return;
+
+      const cleaned = rangeStr.trim();
+      if (!cleaned) {
+        showStatus('error', 'Zadejte rozsah stránek, například „1-3, 5, 8-10“.');
+        return;
+      }
+
+      const selectedIndices = new Set();
+      const parts = cleaned.split(',');
+
+      for (const rawPart of parts) {
+        const part = rawPart.trim();
+        if (!part) continue;
+
+        if (/^\d+$/.test(part)) {
+          const pageNum = parseInt(part, 10);
+          if (pageNum < 1 || pageNum > total) {
+            showStatus('error', `Stránka ${pageNum} je mimo rozsah (platné stránky: 1 až ${total}).`);
+            return;
+          }
+          selectedIndices.add(pageNum - 1);
+        } else if (/^(\d+)\s*-\s*(\d+)$/.test(part)) {
+          const match = part.match(/^(\d+)\s*-\s*(\d+)$/);
+          const start = parseInt(match[1], 10);
+          const end = parseInt(match[2], 10);
+          if (start < 1 || end < 1 || start > total || end > total || start > end) {
+            showStatus('error', `Neplatný rozsah „${part}“. Platné stránky jsou 1 až ${total}.`);
+            return;
+          }
+          for (let i = start; i <= end; i++) {
+            selectedIndices.add(i - 1);
+          }
+        } else {
+          showStatus('error', `Neplatný zápis „${part}“. Použijte čísla a rozsahy jako „1-3, 5, 8-10“.`);
+          return;
+        }
+      }
+
+      state.pages.forEach((page, idx) => {
+        page.selected = selectedIndices.has(idx);
+      });
+
+      hideStatus();
+      renderGrid();
+      updateSummaryControls();
+    }
+
+    /**
+     * Export selected pages in current grid order using pdf-lib
+     */
+    async function exportSelectedPagesToPdf() {
+      const selectedPages = state.pages.filter((p) => p.selected);
+      if (selectedPages.length === 0) {
+        showStatus('error', 'Před exportem vyberte alespoň jednu stránku.');
+        return;
+      }
+
+      const originalBtnHtml = dom.exportBtn.innerHTML;
+      dom.exportBtn.disabled = true;
+      dom.exportBtn.innerHTML = `
+        <span class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin-fast"></span>
+        <span>Vytvářím PDF...</span>
+      `;
+
+      try {
+        const mergedPdf = await PDFLib.PDFDocument.create();
+
+        for (const pageItem of selectedPages) {
+          if (pageItem.type === 'blank') {
+            const w = pageItem.blankWidth || DEFAULT_BLANK_DIMENSIONS.width;
+            const h = pageItem.blankHeight || DEFAULT_BLANK_DIMENSIONS.height;
+            mergedPdf.addPage([w, h]);
+            continue;
+          }
+
+          const sourceDocEntry = state.documents.get(pageItem.docId);
+          if (!sourceDocEntry) continue;
+
+          let copiedSuccessfully = false;
+          if (sourceDocEntry.pdfLibDoc) {
+            try {
+              const [copiedPage] = await mergedPdf.copyPages(sourceDocEntry.pdfLibDoc, [
+                pageItem.sourcePageIndex,
+              ]);
+              mergedPdf.addPage(copiedPage);
+              copiedSuccessfully = true;
+            } catch (copyErr) {
+              console.warn('Direct copyPages failed, trying PDF.js render fallback:', copyErr);
+            }
+          }
+
+          if (!copiedSuccessfully && sourceDocEntry.pdfJsDoc) {
+            const jsPage = await sourceDocEntry.pdfJsDoc.getPage(pageItem.sourcePageIndex + 1);
+            const viewport = jsPage.getViewport({ scale: 1 });
+            const renderScale = Math.min(2.0, Math.max(1.2, 1400 / viewport.width));
+            const hiResViewport = jsPage.getViewport({ scale: renderScale });
+
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d', { alpha: false });
+            canvas.width = Math.max(1, Math.floor(hiResViewport.width));
+            canvas.height = Math.max(1, Math.floor(hiResViewport.height));
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            await jsPage.render({ canvasContext: ctx, viewport: hiResViewport }).promise;
+            const jpgDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            const base64Data = jpgDataUrl.split(',')[1] || '';
+            const binaryStr = atob(base64Data);
+            const jpgBytes = new Uint8Array(binaryStr.length);
+            for (let b = 0; b < binaryStr.length; b++) {
+              jpgBytes[b] = binaryStr.charCodeAt(b);
+            }
+
+            const embeddedImg = await mergedPdf.embedJpg(jpgBytes);
+            const fallbackPage = mergedPdf.addPage([viewport.width, viewport.height]);
+            fallbackPage.drawImage(embeddedImg, {
+              x: 0,
+              y: 0,
+              width: viewport.width,
+              height: viewport.height,
+            });
+
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
+
+        const pdfBytes = await mergedPdf.save();
+        const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+
+        let rawName = (dom.exportFilename.value || 'spojeny-dokument').trim();
+        rawName = rawName.replace(/\.pdf$/i, '') || 'spojeny-dokument';
+        const finalFilename = `${rawName}.pdf`;
+
+        const downloadLink = document.createElement('a');
+        downloadLink.href = url;
+        downloadLink.download = finalFilename;
+        document.body.appendChild(downloadLink);
+        downloadLink.click();
+        document.body.removeChild(downloadLink);
+
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+        const count = selectedPages.length;
+        const pageWord = count === 1 ? 'stránka' : count < 5 ? 'stránky' : 'stránek';
+        showStatus(
+          'success',
+          `Soubor „${finalFilename}“ byl exportován — ${count} ${pageWord} (${formatFileSize(pdfBytes.byteLength)}).`
+        );
+      } catch (err) {
+        console.error('Export failed:', err);
+        showStatus('error', `Export PDF se nezdařil: ${err.message || 'Neznámá chyba'}`);
+      } finally {
+        dom.exportBtn.innerHTML = originalBtnHtml;
+        // Re-bind reference to selectedCountBadge inside button
+        dom.selectedCountBadge = document.getElementById('selectedCountBadge');
+        updateSummaryControls();
+      }
+    }
+
+    /**
+     * Render Loaded Files List
+     */
+    function renderLoadedFiles() {
+      const docs = Array.from(state.documents.values());
+      dom.fileCountPill.textContent = docs.length;
+      const total = state.pages.length;
+      const pageWord = total === 1 ? 'stránka' : total < 5 ? 'stránky' : 'stránek';
+      dom.totalPagesSummary.textContent = `Celkem ${total} ${pageWord}`;
+
+      if (docs.length === 0) {
+        dom.loadedFilesEmpty.classList.remove('hidden');
+        dom.loadedFilesList.innerHTML = '';
+        return;
+      }
+
+      dom.loadedFilesEmpty.classList.add('hidden');
+      dom.loadedFilesList.innerHTML = docs
+        .map(
+          (doc) => `
+          <li class="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <span class="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-semibold rounded-md border shrink-0 ${doc.color.bg} ${doc.color.text} ${doc.color.border}">
+                <span class="w-1.5 h-1.5 rounded-full ${doc.color.dot}"></span>
+                ${escapeHtml(doc.label)}
+              </span>
+              <span class="text-xs font-medium text-slate-800 truncate" title="${escapeHtml(doc.name)}">
+                ${escapeHtml(doc.name)}
+              </span>
+            </div>
+            <div class="flex items-center gap-3 shrink-0">
+              <span class="text-xs text-slate-500">${doc.pageCount} ${doc.pageCount === 1 ? 'str.' : 'str.'}</span>
+              <button
+                type="button"
+                data-remove-doc="${doc.id}"
+                title="Odebrat ${escapeHtml(doc.name)}"
+                class="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+              >
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+              </button>
+            </div>
+          </li>
+        `
+        )
+        .join('');
+    }
+
+    /**
+     * Render Unified Page Thumbnail Grid
+     */
+    function renderGrid() {
+      const total = state.pages.length;
+
+      if (total === 0) {
+        dom.emptyGridPlaceholder.classList.remove('hidden');
+        dom.selectionActionsGroup.classList.add('hidden');
+        dom.selectionActionsGroup.classList.remove('flex');
+        dom.rangeForm.classList.add('hidden');
+        dom.rangeForm.classList.remove('flex');
+        dom.gridHeaderBar.classList.add('hidden');
+        dom.pagesGrid.innerHTML = '';
+        return;
+      }
+
+      dom.emptyGridPlaceholder.classList.add('hidden');
+      dom.selectionActionsGroup.classList.remove('hidden');
+      dom.selectionActionsGroup.classList.add('flex');
+      dom.rangeForm.classList.remove('hidden');
+      dom.rangeForm.classList.add('flex');
+      dom.gridHeaderBar.classList.remove('hidden');
+
+      dom.pagesGrid.innerHTML = state.pages
+        .map((page, index) => {
+          const isBlank = page.type === 'blank';
+          const doc = !isBlank ? state.documents.get(page.docId) : null;
+          const color = doc ? doc.color : DOC_BADGE_COLORS[0];
+          const docLabel = doc ? doc.label : 'PDF';
+          const sourcePageNum = !isBlank ? page.sourcePageIndex + 1 : null;
+          const outputPos = index + 1;
+
+          const cardStateClasses = page.selected
+            ? 'border-blue-500 bg-white ring-2 ring-blue-500/20 shadow-sm'
+            : 'border-slate-200 bg-slate-100/80 opacity-60 hover:opacity-85';
+
+          const previewContentHtml = isBlank
+            ? `<div class="w-full h-full rounded-lg border-2 border-dashed border-slate-300 bg-white flex flex-col items-center justify-center p-3 text-center">
+                 <div class="w-8 h-8 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mb-1.5">
+                   <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                     <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                   </svg>
+                 </div>
+                 <span class="text-xs font-semibold text-slate-600">Prázdná stránka</span>
+                 <span class="text-[10px] text-slate-400 mt-0.5 leading-tight">${escapeHtml(page.blankSizeLabel || DEFAULT_BLANK_DIMENSIONS.label)}</span>
+               </div>`
+            : page.thumbnailDataUrl
+            ? `<img src="${page.thumbnailDataUrl}" alt="${escapeHtml(docLabel)} stránka ${sourcePageNum}" class="w-full h-full object-contain shadow-xs rounded-sm pointer-events-none" />`
+            : `<div class="flex flex-col items-center gap-1.5 text-slate-400">
+                 <span class="w-5 h-5 border-2 border-slate-300 border-t-blue-500 rounded-full animate-spin-fast"></span>
+                 <span class="text-[11px]">Vykresluji...</span>
+               </div>`;
+
+          const footerBadgeHtml = isBlank
+            ? `<span
+                 class="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-semibold rounded border bg-slate-100 text-slate-700 border-slate-300 truncate"
+                 title="Vložená prázdná stránka (${escapeHtml(page.blankSizeLabel || DEFAULT_BLANK_DIMENSIONS.label)})"
+               >
+                 PRÁZDNÁ
+               </span>`
+            : `<span
+                 class="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-semibold rounded border truncate ${color.bg} ${color.text} ${color.border}"
+                 title="${doc ? escapeHtml(doc.name) : ''} — Původní stránka ${sourcePageNum}"
+               >
+                 ${escapeHtml(docLabel)} &middot; str. ${sourcePageNum}
+               </span>`;
+
+          return `
+            <article
+              data-uid="${page.uid}"
+              data-index="${index}"
+              draggable="true"
+              class="page-card group relative flex flex-col rounded-xl border-2 overflow-hidden cursor-pointer select-none ${cardStateClasses}"
+            >
+              <!-- Horní část karty: Pořadí, akce a zaškrtávací pole -->
+              <div class="flex items-center justify-between px-2.5 py-2 border-b border-slate-100 bg-white/90 gap-1">
+                <span class="text-xs font-bold text-slate-700">#${outputPos}</span>
+
+                <div class="flex items-center gap-1" onclick="event.stopPropagation()">
+                  <button
+                    type="button"
+                    data-insert-blank-after="${index}"
+                    title="Vložit prázdnou stránku za #${outputPos}"
+                    aria-label="Vložit prázdnou stránku za stránku ${outputPos}"
+                    class="px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded border border-transparent hover:border-blue-200 transition-colors"
+                  >
+                    +Prázdná
+                  </button>
+
+                  ${
+                    isBlank
+                      ? `<button
+                           type="button"
+                           data-remove-blank="${page.uid}"
+                           title="Odstranit tuto prázdnou stránku"
+                           aria-label="Odstranit prázdnou stránku ${outputPos}"
+                           class="p-0.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
+                         >
+                           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                             <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                           </svg>
+                         </button>`
+                      : ''
+                  }
+
+                  <label class="inline-flex items-center cursor-pointer ml-0.5">
+                    <input
+                      type="checkbox"
+                      data-toggle-uid="${page.uid}"
+                      ${page.selected ? 'checked' : ''}
+                      aria-label="Vybrat stránku ${outputPos}"
+                      class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <!-- Náhled stránky -->
+              <div class="thumb-slot relative aspect-[3/4] w-full bg-slate-100 flex items-center justify-center p-2.5 overflow-hidden">
+                ${previewContentHtml}
+              </div>
+
+              <!-- Patička karty: Štítek zdroje a tlačítka posunu -->
+              <div class="px-2.5 py-2 bg-white border-t border-slate-100 flex items-center justify-between gap-1">
+                ${footerBadgeHtml}
+
+                <div class="flex items-center gap-0.5 shrink-0" onclick="event.stopPropagation()">
+                  <button
+                    type="button"
+                    data-move-left="${index}"
+                    ${index === 0 ? 'disabled' : ''}
+                    title="Posunout stránku vlevo"
+                    aria-label="Posunout stránku vlevo"
+                    class="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:pointer-events-none"
+                  >
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    data-move-right="${index}"
+                    ${index === total - 1 ? 'disabled' : ''}
+                    title="Posunout stránku vpravo"
+                    aria-label="Posunout stránku vpravo"
+                    class="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:pointer-events-none"
+                  >
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </article>
+          `;
+        })
+        .join('');
+    }
+
+    /**
+     * Update selection counts and Export button state
+     */
+    function updateSummaryControls() {
+      const total = state.pages.length;
+      const selectedCount = state.pages.filter((p) => p.selected).length;
+
+      if (dom.selectedCountBadge) {
+        dom.selectedCountBadge.textContent = selectedCount;
+      }
+      dom.exportBtn.disabled = selectedCount === 0;
+      dom.selectionSummaryText.textContent = `Vybráno ${selectedCount} z ${total} ${total === 1 ? 'stránky' : total < 5 ? 'stránek' : 'stránek'}`;
+    }
+
+    /**
+     * Master UI re-render
+     */
+    function renderAll() {
+      renderLoadedFiles();
+      renderGrid();
+      updateSummaryControls();
+    }
+
+    /**
+     * Escape HTML special characters for safe rendering
+     */
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    /* =========================================================================
+       Event Listeners
+       ========================================================================= */
+
+    // File input change
+    dom.pdfFileInput.addEventListener('change', (e) => {
+      handleFilesUpload(e.target.files);
+    });
+
+    // Drag-and-drop file upload on Dropzone
+    ['dragenter', 'dragover'].forEach((evtName) => {
+      dom.dropZone.addEventListener(evtName, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dom.dropZone.classList.add('border-blue-500', 'bg-blue-50/70');
+      });
+    });
+
+    ['dragleave', 'drop'].forEach((evtName) => {
+      dom.dropZone.addEventListener(evtName, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dom.dropZone.classList.remove('border-blue-500', 'bg-blue-50/70');
+      });
+    });
+
+    dom.dropZone.addEventListener('drop', (e) => {
+      if (e.dataTransfer && e.dataTransfer.files) {
+        handleFilesUpload(e.dataTransfer.files);
+      }
+    });
+
+    // Remove loaded PDF document
+    dom.loadedFilesList.addEventListener('click', (e) => {
+      const removeBtn = e.target.closest('[data-remove-doc]');
+      if (removeBtn) {
+        removeDocument(removeBtn.getAttribute('data-remove-doc'));
+      }
+    });
+
+    // Add blank page at the end of the workspace
+    dom.addBlankPageBtn.addEventListener('click', () => {
+      addBlankPage();
+    });
+
+    // Quick selection toolbar buttons
+    dom.selectAllBtn.addEventListener('click', () => {
+      state.pages.forEach((p) => (p.selected = true));
+      renderGrid();
+      updateSummaryControls();
+    });
+
+    dom.deselectAllBtn.addEventListener('click', () => {
+      state.pages.forEach((p) => (p.selected = false));
+      renderGrid();
+      updateSummaryControls();
+    });
+
+    dom.invertSelectionBtn.addEventListener('click', () => {
+      state.pages.forEach((p) => (p.selected = !p.selected));
+      renderGrid();
+      updateSummaryControls();
+    });
+
+    // Range selection form submission
+    dom.rangeForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      applyPageRangeSelection(dom.pageRangeInput.value);
+    });
+
+    // Grid interactions: toggle card selection, checkbox, move left/right, insert/remove blank
+    function runCardAction(actionEl) {
+      if (!actionEl) return false;
+
+      if (actionEl.hasAttribute('data-insert-blank-after')) {
+        addBlankPage(actionEl.getAttribute('data-insert-blank-after'));
+        return true;
+      }
+      if (actionEl.hasAttribute('data-remove-blank')) {
+        removeBlankPage(actionEl.getAttribute('data-remove-blank'));
+        return true;
+      }
+      if (actionEl.hasAttribute('data-move-left')) {
+        movePageByOffset(actionEl.getAttribute('data-move-left'), -1);
+        return true;
+      }
+      if (actionEl.hasAttribute('data-move-right')) {
+        movePageByOffset(actionEl.getAttribute('data-move-right'), 1);
+        return true;
+      }
+      return false;
+    }
+
+    const cardActionSelector =
+      '[data-insert-blank-after], [data-remove-blank], [data-move-left], [data-move-right]';
+
+    // Handle action buttons immediately on pointerdown/mousedown so drag/focus quirks cannot swallow clicks
+    dom.pagesGrid.addEventListener('pointerdown', (e) => {
+      const actionTarget = e.target.closest(cardActionSelector);
+      if (!actionTarget || actionTarget.disabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      actionTarget.dataset.handledByPointer = '1';
+      runCardAction(actionTarget);
+    });
+
+    dom.pagesGrid.addEventListener('click', (e) => {
+      const actionTarget = e.target.closest(cardActionSelector);
+
+      if (actionTarget) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (actionTarget.dataset.handledByPointer === '1') {
+          delete actionTarget.dataset.handledByPointer;
+          return;
+        }
+        if (!actionTarget.disabled) {
+          runCardAction(actionTarget);
+        }
+        return;
+      }
+
+      if (e.target.closest('input[type="checkbox"], label')) {
+        return;
+      }
+
+      const card = e.target.closest('[data-uid]');
+      if (card) {
+        togglePageSelection(card.getAttribute('data-uid'));
+      }
+    });
+
+    dom.pagesGrid.addEventListener('change', (e) => {
+      const checkbox = e.target.closest('[data-toggle-uid]');
+      if (checkbox) {
+        e.stopPropagation();
+        togglePageSelection(checkbox.getAttribute('data-toggle-uid'));
+      }
+    });
+
+    /* HTML5 Drag-and-Drop Reordering within Page Grid */
+    function clearDragIndicators() {
+      dom.pagesGrid.querySelectorAll('.page-card').forEach((el) => {
+        el.classList.remove('dragging', 'drop-before', 'drop-after');
+      });
+    }
+
+    dom.pagesGrid.addEventListener('dragstart', (e) => {
+      if (e.target.closest('button, input, label')) {
+        e.preventDefault();
+        return;
+      }
+      const card = e.target.closest('.page-card');
+      if (!card) return;
+      state.draggedUid = card.getAttribute('data-uid');
+      card.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', state.draggedUid);
+      }
+    });
+
+    dom.pagesGrid.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (!state.draggedUid) return;
+
+      const targetCard = e.target.closest('.page-card');
+      if (!targetCard) return;
+
+      const targetUid = targetCard.getAttribute('data-uid');
+      if (targetUid === state.draggedUid) return;
+
+      const rect = targetCard.getBoundingClientRect();
+      const midpointX = rect.left + rect.width / 2;
+      const position = e.clientX < midpointX ? 'before' : 'after';
+
+      if (state.dropTargetUid !== targetUid || state.dropPosition !== position) {
+        dom.pagesGrid.querySelectorAll('.drop-before, .drop-after').forEach((el) => {
+          el.classList.remove('drop-before', 'drop-after');
+        });
+        targetCard.classList.add(position === 'before' ? 'drop-before' : 'drop-after');
+        state.dropTargetUid = targetUid;
+        state.dropPosition = position;
+      }
+    });
+
+    dom.pagesGrid.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (state.draggedUid && state.dropTargetUid) {
+        reorderPages(state.draggedUid, state.dropTargetUid, state.dropPosition);
+      }
+      state.draggedUid = null;
+      state.dropTargetUid = null;
+      state.dropPosition = null;
+      clearDragIndicators();
+    });
+
+    dom.pagesGrid.addEventListener('dragend', () => {
+      state.draggedUid = null;
+      state.dropTargetUid = null;
+      state.dropPosition = null;
+      clearDragIndicators();
+    });
+
+    // Export button & status banner dismissal
+    dom.exportBtn.addEventListener('click', exportSelectedPagesToPdf);
+    dom.dismissStatusBtn.addEventListener('click', hideStatus);
+
+    // Initial render
+    renderAll();
+  </script>
+</body>
+</html>

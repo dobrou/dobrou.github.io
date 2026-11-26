@@ -1,0 +1,1425 @@
+<!-- PDF.js & pdf-lib via CDNs with fallback handling -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+
+  <script>
+    /*
+     * =========================================================================
+     * APPLICATION PLAN & ARCHITECTURE NODES
+     * =========================================================================
+     * [Node 1: PDF Ingestion & Session Persistence]
+     *   - Load PDFs from local files, drag-and-drop, remote URLs, or sample generator
+     *   - Persist last opened document, page, zoom, and strokes in IndexedDB
+     *
+     * [Node 2: Dual-Canvas Rendering & Zoom Engine]
+     *   - Render PDF pages on the base canvas via PDF.js at dynamic zoom scales
+     *   - Overlay normalized (0..1) vector strokes on the drawing canvas for crisp scaling
+     *
+     * [Node 3: Drawing Tools & Stroke History]
+     *   - Support Pen, Highlighter, and Eraser with custom color and brush size controls
+     *   - Maintain per-page Undo/Redo stacks and page-clear confirmation flow
+     *
+     * [Node 4: Multi-Touch Gestures & Overlay HUD]
+     *   - Handle 1-finger freehand drawing, 2-finger pinch/pan, and 3-finger page swipes
+     *   - Keep the transparent toolbar overlaid without shifting the workspace, with
+     *     auto-hide while drawing and quick Fullscreen / Toolbar restore controls
+     *
+     * [Node 5: Annotated Export]
+     *   - Export current page as a composited PNG or all pages as a merged PDF via pdf-lib
+     * =========================================================================
+     */
+
+    // Helper to dynamically load a script tag and await its load/error event
+    function loadScriptTag(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.async = true;
+        script.crossOrigin = 'anonymous';
+        script.referrerPolicy = 'no-referrer';
+        script.onload = () => resolve(true);
+        script.onerror = () => reject(new Error(`Failed to load script: ${src}`));
+        document.head.appendChild(script);
+      });
+    }
+
+    // Ensure pdfjsLib is available, trying fallback CDNs if needed
+    async function ensurePdfJsLoaded() {
+      if (window.pdfjsLib) {
+        if (window.pdfjsLib.GlobalWorkerOptions) {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        }
+        return window.pdfjsLib;
+      }
+
+      const pdfJsCandidates = [
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
+        'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js',
+        'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js'
+      ];
+
+      for (const url of pdfJsCandidates) {
+        try {
+          await loadScriptTag(url);
+          if (window.pdfjsLib) {
+            if (window.pdfjsLib.GlobalWorkerOptions) {
+              window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                url.endsWith('pdf.min.js')
+                  ? url.replace(/pdf\.min\.js$/, 'pdf.worker.min.js')
+                  : 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+            }
+            return window.pdfjsLib;
+          }
+        } catch (_) {
+          // Try next CDN mirror
+        }
+      }
+
+      throw new Error('PDF.js library could not be loaded from available CDNs.');
+    }
+
+    // Ensure PDFLib is available for sample generation and PDF export
+    async function ensurePdfLibLoaded() {
+      if (window.PDFLib) return window.PDFLib;
+      const pdfLibCandidates = [
+        'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
+        'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js'
+      ];
+      for (const url of pdfLibCandidates) {
+        try {
+          await loadScriptTag(url);
+          if (window.PDFLib) return window.PDFLib;
+        } catch (_) {
+          // Try next CDN mirror
+        }
+      }
+      return null;
+    }
+
+    // Safe initial worker configuration if pdfjsLib is already present
+    if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+
+    /**
+     * Application State
+     * Annotations are stored as resolution-independent vector strokes per page (normalized 0..1 coordinates)
+     * so zooming in/out or exporting at high DPI stays razor sharp!
+     */
+    const state = {
+      pdfDoc: null,               // PDF.js document proxy
+      rawPdfBytes: null,          // ArrayBuffer of loaded PDF for pdf-lib export
+      sourceUrl: null,            // Remote URL if loaded via URL
+      fileName: 'annotated.pdf',
+      currentPage: 1,
+      totalPages: 0,
+      scale: 1.0,
+      renderTask: null,
+
+      // Active Drawing Tool Settings
+      tool: 'pen',                // 'pen' | 'highlighter' | 'eraser'
+      color: '#ef4444',           // Default red pen
+      size: 4,                    // Brush size in px (at base scale)
+
+      // Per-page stroke storage: { [pageNumber]: [ StrokeObject, ... ] }
+      pageStrokes: {},
+      pageRedoStacks: {},
+
+      // Current active stroke while drawing
+      isDrawing: false,
+      currentStroke: null,
+
+      // Toolbar & Fullscreen visibility state
+      toolbarHidden: false,
+      autoHiddenByDrawing: false,
+      isFullscreen: false
+    };
+
+    /**
+     * DOM Element References
+     */
+    const dom = {
+      mainToolbar: document.getElementById('main-toolbar'),
+      floatingHud: document.getElementById('floating-hud'),
+      btnHideToolbar: document.getElementById('btn-hide-toolbar'),
+      btnShowToolbarHud: document.getElementById('btn-show-toolbar-hud'),
+      btnFullscreen: document.getElementById('btn-fullscreen'),
+      iconFullscreenEnter: document.getElementById('icon-fullscreen-enter'),
+      iconFullscreenExit: document.getElementById('icon-fullscreen-exit'),
+
+      fileInput: document.getElementById('file-input'),
+      btnOpenFile: document.getElementById('btn-open-file'),
+      btnEmptyOpen: document.getElementById('btn-empty-open'),
+      btnOpenUrl: document.getElementById('btn-open-url'),
+      btnEmptyUrl: document.getElementById('btn-empty-url'),
+      btnSamplePdf: document.getElementById('btn-sample-pdf'),
+      btnEmptySample: document.getElementById('btn-empty-sample'),
+
+      urlModal: document.getElementById('url-modal'),
+      urlInput: document.getElementById('url-input'),
+      btnFillSampleUrl: document.getElementById('btn-fill-sample-url'),
+      btnCancelUrl: document.getElementById('btn-cancel-url'),
+      btnConfirmUrl: document.getElementById('btn-confirm-url'),
+
+      navControls: document.getElementById('nav-controls'),
+      btnPrevPage: document.getElementById('btn-prev-page'),
+      btnNextPage: document.getElementById('btn-next-page'),
+      pageIndicator: document.getElementById('page-indicator'),
+      btnZoomOut: document.getElementById('btn-zoom-out'),
+      btnZoomIn: document.getElementById('btn-zoom-in'),
+      btnFitWidth: document.getElementById('btn-fit-width'),
+      zoomIndicator: document.getElementById('zoom-indicator'),
+
+      drawingControls: document.getElementById('drawing-controls'),
+      toolButtons: document.querySelectorAll('.tool-btn'),
+      colorSwatches: document.querySelectorAll('.color-swatch'),
+      customColorInput: document.getElementById('custom-color-input'),
+      brushSizeSlider: document.getElementById('brush-size-slider'),
+      brushSizeLabel: document.getElementById('brush-size-label'),
+      sizePreviewDot: document.getElementById('size-preview-dot'),
+      btnUndo: document.getElementById('btn-undo'),
+      btnRedo: document.getElementById('btn-redo'),
+      btnClearPage: document.getElementById('btn-clear-page'),
+
+      exportControls: document.getElementById('export-controls'),
+      btnExportPng: document.getElementById('btn-export-png'),
+      btnExportPdf: document.getElementById('btn-export-pdf'),
+
+      workspace: document.getElementById('workspace-container'),
+      dropOverlay: document.getElementById('drop-overlay'),
+      emptyState: document.getElementById('empty-state'),
+      canvasStage: document.getElementById('canvas-stage'),
+      pageShadowWrapper: document.getElementById('page-shadow-wrapper'),
+      pdfCanvas: document.getElementById('pdf-canvas'),
+      drawCanvas: document.getElementById('draw-canvas'),
+      toastContainer: document.getElementById('toast-container'),
+
+      confirmModal: document.getElementById('confirm-modal'),
+      btnCancelClear: document.getElementById('btn-cancel-clear'),
+      btnConfirmClear: document.getElementById('btn-confirm-clear')
+    };
+
+    const pdfCtx = dom.pdfCanvas.getContext('2d');
+    const drawCtx = dom.drawCanvas.getContext('2d');
+
+    // IndexedDB configuration for persisting last opened PDF + drawings
+    const STORAGE_DB_NAME = 'PdfAnnotatorStudioDB';
+    const STORAGE_STORE_NAME = 'sessionStore';
+    const SESSION_RECORD_KEY = 'lastSession';
+
+    function openSessionDb() {
+      return new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) {
+          reject(new Error('IndexedDB unsupported'));
+          return;
+        }
+        const req = indexedDB.open(STORAGE_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORAGE_STORE_NAME)) {
+            db.createObjectStore(STORAGE_STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveSessionToStorage() {
+      if (!state.pdfDoc) return;
+      try {
+        const db = await openSessionDb();
+        const payload = {
+          fileName: state.fileName,
+          sourceUrl: state.sourceUrl || null,
+          rawPdfBytes: state.rawPdfBytes ? state.rawPdfBytes.slice(0) : null,
+          currentPage: state.currentPage,
+          scale: state.scale,
+          pageStrokes: state.pageStrokes,
+          pageRedoStacks: state.pageRedoStacks,
+          updatedAt: Date.now()
+        };
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORAGE_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORAGE_STORE_NAME);
+          const putReq = store.put(payload, SESSION_RECORD_KEY);
+          putReq.onsuccess = () => resolve();
+          putReq.onerror = () => reject(putReq.error);
+        });
+      } catch (err) {
+        console.warn('Could not save session to IndexedDB:', err);
+      }
+    }
+
+    async function loadSavedSession() {
+      try {
+        const db = await openSessionDb();
+        const record = await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORAGE_STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORAGE_STORE_NAME);
+          const getReq = store.get(SESSION_RECORD_KEY);
+          getReq.onsuccess = () => resolve(getReq.result || null);
+          getReq.onerror = () => reject(getReq.error);
+        });
+        if (!record) return false;
+
+        if (record.rawPdfBytes) {
+          const pdfjs = await ensurePdfJsLoaded();
+          const bufferForPdfJs = record.rawPdfBytes.slice(0);
+          state.rawPdfBytes = record.rawPdfBytes.slice(0);
+          state.fileName = record.fileName || 'annotated.pdf';
+          state.sourceUrl = record.sourceUrl || null;
+          state.pdfDoc = await pdfjs.getDocument({ data: bufferForPdfJs }).promise;
+        } else if (record.sourceUrl) {
+          const pdfjs = await ensurePdfJsLoaded();
+          state.rawPdfBytes = null;
+          state.fileName = record.fileName || 'remote-annotated.pdf';
+          state.sourceUrl = record.sourceUrl;
+          state.pdfDoc = await pdfjs.getDocument({ url: record.sourceUrl }).promise;
+        } else {
+          return false;
+        }
+
+        state.totalPages = state.pdfDoc.numPages;
+        state.currentPage = Math.min(Math.max(1, record.currentPage || 1), state.totalPages);
+        state.pageStrokes = record.pageStrokes || {};
+        state.pageRedoStacks = record.pageRedoStacks || {};
+
+        dom.emptyState.classList.add('hidden');
+        dom.canvasStage.classList.remove('hidden');
+        dom.navControls.classList.remove('opacity-50', 'pointer-events-none');
+        dom.drawingControls.classList.remove('opacity-50', 'pointer-events-none');
+        dom.exportControls.classList.remove('opacity-50', 'pointer-events-none');
+
+        if (typeof record.scale === 'number' && record.scale > 0) {
+          state.scale = record.scale;
+          await renderCurrentPage();
+        } else {
+          await fitPageToWidth();
+        }
+
+        showToast(`Restored "${state.fileName}" with your drawings`, 'info');
+        return true;
+      } catch (err) {
+        console.warn('Could not restore saved session:', err);
+        return false;
+      }
+    }
+
+    /**
+     * Display a non-blocking toast notification
+     */
+    function showToast(message, type = 'info') {
+      const colors = {
+        info: 'bg-zinc-800/95 border-zinc-700 text-zinc-100',
+        success: 'bg-emerald-950/95 border-emerald-700 text-emerald-200',
+        error: 'bg-rose-950/95 border-rose-700 text-rose-200'
+      };
+      const toast = document.createElement('div');
+      toast.className = `px-3.5 py-2 rounded-lg border shadow-xl text-xs font-medium transition-all duration-200 ${colors[type] || colors.info}`;
+      toast.textContent = message;
+      dom.toastContainer.appendChild(toast);
+
+      setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateY(-6px)';
+        setTimeout(() => toast.remove(), 200);
+      }, 2800);
+    }
+
+    /**
+     * Update toolbar & floating HUD visibility without shifting the document stage.
+     * The toolbar is fixed on top with semi-transparency so showing/hiding it never moves the PDF.
+     */
+    function syncToolbarAndHud() {
+      const shouldHideToolbar = state.toolbarHidden || state.autoHiddenByDrawing;
+      if (shouldHideToolbar) {
+        dom.mainToolbar.classList.add('-translate-y-full', 'opacity-0', 'pointer-events-none');
+      } else {
+        dom.mainToolbar.classList.remove('-translate-y-full', 'opacity-0', 'pointer-events-none');
+      }
+
+      const showHud = shouldHideToolbar || state.isFullscreen;
+      if (showHud) {
+        dom.floatingHud.classList.remove('hidden');
+        dom.floatingHud.classList.add('flex');
+      } else {
+        dom.floatingHud.classList.add('hidden');
+        dom.floatingHud.classList.remove('flex');
+      }
+
+      if (state.isFullscreen) {
+        dom.iconFullscreenEnter.classList.add('hidden');
+        dom.iconFullscreenExit.classList.remove('hidden');
+        dom.btnFullscreen.setAttribute('title', 'Exit Fullscreen (F)');
+        dom.btnFullscreen.setAttribute('aria-label', 'Exit Fullscreen');
+      } else {
+        dom.iconFullscreenEnter.classList.remove('hidden');
+        dom.iconFullscreenExit.classList.add('hidden');
+        dom.btnFullscreen.setAttribute('title', 'Enter Fullscreen (F)');
+        dom.btnFullscreen.setAttribute('aria-label', 'Enter Fullscreen');
+      }
+    }
+
+    function setToolbarHidden(hidden, fromDrawing = false) {
+      if (fromDrawing) {
+        if (!state.toolbarHidden) {
+          state.autoHiddenByDrawing = hidden;
+        }
+      } else {
+        state.toolbarHidden = hidden;
+        if (!hidden) {
+          state.autoHiddenByDrawing = false;
+        }
+      }
+      syncToolbarAndHud();
+    }
+
+    async function toggleFullscreen() {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (err) {
+        state.isFullscreen = !state.isFullscreen;
+        syncToolbarAndHud();
+        showToast(state.isFullscreen ? 'Expanded view enabled' : 'Expanded view exited', 'info');
+      }
+    }
+
+    document.addEventListener('fullscreenchange', () => {
+      state.isFullscreen = Boolean(document.fullscreenElement);
+      syncToolbarAndHud();
+    });
+
+    dom.btnHideToolbar.addEventListener('click', () => {
+      setToolbarHidden(true, false);
+    });
+
+    dom.btnShowToolbarHud.addEventListener('click', () => {
+      setToolbarHidden(false, false);
+    });
+
+    dom.btnFullscreen.addEventListener('click', toggleFullscreen);
+
+    /**
+     * Load PDF from ArrayBuffer
+     */
+    async function loadPdfFromBytes(arrayBuffer, name = 'document.pdf', sourceUrl = null) {
+      try {
+        const pdfjs = await ensurePdfJsLoaded();
+        // Clone buffer so PDF.js worker transfer doesn't detach the buffer we keep for pdf-lib
+        const bufferForPdfJs = arrayBuffer.slice(0);
+        state.rawPdfBytes = arrayBuffer.slice(0);
+        state.sourceUrl = sourceUrl;
+        state.fileName = name.replace(/\.pdf$/i, '') + '-annotated.pdf';
+
+        const loadingTask = pdfjs.getDocument({ data: bufferForPdfJs });
+        state.pdfDoc = await loadingTask.promise;
+        state.totalPages = state.pdfDoc.numPages;
+        state.currentPage = 1;
+        state.pageStrokes = {};
+        state.pageRedoStacks = {};
+
+        // Show stage & enable toolbar controls
+        dom.emptyState.classList.add('hidden');
+        dom.canvasStage.classList.remove('hidden');
+        dom.navControls.classList.remove('opacity-50', 'pointer-events-none');
+        dom.drawingControls.classList.remove('opacity-50', 'pointer-events-none');
+        dom.exportControls.classList.remove('opacity-50', 'pointer-events-none');
+
+        await fitPageToWidth();
+        await saveSessionToStorage();
+        showToast(`Loaded "${name}" (${state.totalPages} page${state.totalPages > 1 ? 's' : ''})`, 'success');
+      } catch (err) {
+        console.error('Error loading PDF:', err);
+        showToast('Could not load PDF. Ensure the file is a valid PDF document.', 'error');
+      }
+    }
+
+    /**
+     * Calculate scale to fit workspace width comfortably
+     */
+    async function fitPageToWidth() {
+      if (!state.pdfDoc) return;
+      try {
+        const page = await state.pdfDoc.getPage(state.currentPage);
+        const unscaledViewport = page.getViewport({ scale: 1.0 });
+        const availableWidth = Math.max(260, dom.workspace.clientWidth - 36);
+        const computedScale = Math.min(2.5, Math.max(0.4, availableWidth / unscaledViewport.width));
+        state.scale = Math.round(computedScale * 100) / 100;
+        await renderCurrentPage();
+      } catch (err) {
+        console.error('Error fitting page width:', err);
+      }
+    }
+
+    /**
+     * Render current PDF page onto pdfCanvas and align drawCanvas overlay
+     */
+    async function renderCurrentPage() {
+      if (!state.pdfDoc) return;
+
+      // Cancel any in-flight render task to avoid overlapping canvas draws
+      if (state.renderTask) {
+        try {
+          state.renderTask.cancel();
+        } catch (_) {
+          // Ignore cancellation errors
+        }
+      }
+
+      try {
+        const page = await state.pdfDoc.getPage(state.currentPage);
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const viewport = page.getViewport({ scale: state.scale });
+
+        const cssWidth = Math.floor(viewport.width);
+        const cssHeight = Math.floor(viewport.height);
+
+        // Set visual CSS dimensions
+        dom.pageShadowWrapper.style.width = `${cssWidth}px`;
+        dom.pageShadowWrapper.style.height = `${cssHeight}px`;
+        dom.pdfCanvas.style.width = `${cssWidth}px`;
+        dom.pdfCanvas.style.height = `${cssHeight}px`;
+        dom.drawCanvas.style.width = `${cssWidth}px`;
+        dom.drawCanvas.style.height = `${cssHeight}px`;
+
+        // Set backing pixel dimensions scaled by DPR for crisp rendering
+        dom.pdfCanvas.width = Math.floor(cssWidth * dpr);
+        dom.pdfCanvas.height = Math.floor(cssHeight * dpr);
+        dom.drawCanvas.width = Math.floor(cssWidth * dpr);
+        dom.drawCanvas.height = Math.floor(cssHeight * dpr);
+
+        const renderContext = {
+          canvasContext: pdfCtx,
+          viewport: page.getViewport({ scale: state.scale * dpr })
+        };
+
+        state.renderTask = page.render(renderContext);
+        await state.renderTask.promise;
+        state.renderTask = null;
+
+        redrawAnnotations();
+        updateNavUI();
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          console.error('Page render error:', err);
+          showToast('Error rendering PDF page.', 'error');
+        }
+      }
+    }
+
+    /**
+     * Redraw all stored vector strokes + active stroke on drawCanvas
+     */
+    function redrawAnnotations() {
+      const width = dom.drawCanvas.width;
+      const height = dom.drawCanvas.height;
+      drawCtx.clearRect(0, 0, width, height);
+
+      const strokes = state.pageStrokes[state.currentPage] || [];
+      const allStrokes = state.currentStroke ? [...strokes, state.currentStroke] : strokes;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const scaleFactor = state.scale * dpr;
+
+      for (const stroke of allStrokes) {
+        if (!stroke.points || stroke.points.length === 0) continue;
+
+        drawCtx.save();
+        drawCtx.lineCap = 'round';
+        drawCtx.lineJoin = 'round';
+
+        if (stroke.tool === 'eraser') {
+          drawCtx.globalCompositeOperation = 'destination-out';
+          drawCtx.strokeStyle = 'rgba(0,0,0,1)';
+          drawCtx.lineWidth = Math.max(4, stroke.size * scaleFactor * 1.6);
+          drawCtx.globalAlpha = 1;
+        } else if (stroke.tool === 'highlighter') {
+          drawCtx.globalCompositeOperation = 'source-over';
+          drawCtx.strokeStyle = stroke.color;
+          drawCtx.lineWidth = Math.max(6, stroke.size * scaleFactor * 3.2);
+          drawCtx.globalAlpha = 0.35;
+        } else {
+          drawCtx.globalCompositeOperation = 'source-over';
+          drawCtx.strokeStyle = stroke.color;
+          drawCtx.lineWidth = Math.max(1, stroke.size * scaleFactor);
+          drawCtx.globalAlpha = 1;
+        }
+
+        drawCtx.beginPath();
+        const firstPt = stroke.points[0];
+        drawCtx.moveTo(firstPt.x * width, firstPt.y * height);
+
+        if (stroke.points.length === 1) {
+          drawCtx.lineTo(firstPt.x * width + 0.01, firstPt.y * height + 0.01);
+        } else {
+          for (let i = 1; i < stroke.points.length; i++) {
+            const pt = stroke.points[i];
+            drawCtx.lineTo(pt.x * width, pt.y * height);
+          }
+        }
+
+        drawCtx.stroke();
+        drawCtx.restore();
+      }
+    }
+
+    /**
+     * Update pagination, zoom, and undo/redo button states
+     */
+    function updateNavUI() {
+      if (!state.pdfDoc) {
+        dom.pageIndicator.textContent = '0 / 0';
+        dom.zoomIndicator.textContent = '100%';
+        dom.btnPrevPage.disabled = true;
+        dom.btnNextPage.disabled = true;
+        dom.btnUndo.disabled = true;
+        dom.btnRedo.disabled = true;
+        return;
+      }
+
+      dom.pageIndicator.textContent = `${state.currentPage} / ${state.totalPages}`;
+      dom.zoomIndicator.textContent = `${Math.round(state.scale * 100)}%`;
+      dom.btnPrevPage.disabled = state.currentPage <= 1;
+      dom.btnNextPage.disabled = state.currentPage >= state.totalPages;
+
+      const strokes = state.pageStrokes[state.currentPage] || [];
+      const redoStack = state.pageRedoStacks[state.currentPage] || [];
+      dom.btnUndo.disabled = strokes.length === 0;
+      dom.btnRedo.disabled = redoStack.length === 0;
+    }
+
+    /**
+     * Update brush size label & visual dot preview
+     */
+    function updateSizePreview() {
+      dom.brushSizeLabel.textContent = `${state.size}px`;
+      const dotDiameter = Math.max(4, Math.min(22, state.size));
+      dom.sizePreviewDot.style.width = `${dotDiameter}px`;
+      dom.sizePreviewDot.style.height = `${dotDiameter}px`;
+      dom.sizePreviewDot.style.backgroundColor = state.tool === 'eraser' ? '#a1a1aa' : state.color;
+    }
+
+    // Tool Selection Listeners
+    dom.toolButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.tool = btn.dataset.tool;
+        dom.toolButtons.forEach((b) => {
+          b.classList.remove('active', 'bg-indigo-600/80', 'text-white');
+          b.classList.add('text-zinc-300', 'hover:bg-white/10');
+        });
+        btn.classList.add('active', 'bg-indigo-600/80', 'text-white');
+        btn.classList.remove('text-zinc-300', 'hover:bg-white/10');
+
+        if (state.tool === 'eraser') {
+          dom.drawCanvas.style.cursor = 'cell';
+        } else {
+          dom.drawCanvas.style.cursor = 'crosshair';
+        }
+        updateSizePreview();
+      });
+    });
+
+    // Color Swatch Listeners
+    dom.colorSwatches.forEach((swatch) => {
+      swatch.addEventListener('click', () => {
+        state.color = swatch.dataset.color;
+        dom.customColorInput.value = state.color;
+
+        dom.colorSwatches.forEach((s) => s.classList.remove('active', 'ring-2', 'ring-white'));
+        swatch.classList.add('active', 'ring-2', 'ring-white');
+
+        if (state.tool === 'eraser') {
+          state.tool = 'pen';
+          dom.toolButtons.forEach((b) => {
+            const isPen = b.dataset.tool === 'pen';
+            b.classList.toggle('active', isPen);
+            b.classList.toggle('bg-indigo-600/80', isPen);
+            b.classList.toggle('text-white', isPen);
+            b.classList.toggle('text-zinc-300', !isPen);
+          });
+          dom.drawCanvas.style.cursor = 'crosshair';
+        }
+        updateSizePreview();
+      });
+    });
+
+    // Custom Color Picker Listener
+    dom.customColorInput.addEventListener('input', (e) => {
+      state.color = e.target.value;
+      dom.colorSwatches.forEach((s) => s.classList.remove('active', 'ring-2', 'ring-white'));
+      updateSizePreview();
+    });
+
+    // Brush Size Slider Listener
+    dom.brushSizeSlider.addEventListener('input', (e) => {
+      state.size = parseInt(e.target.value, 10) || 4;
+      updateSizePreview();
+    });
+
+    // URL Modal Handlers (Load PDF from URL)
+    const SAMPLE_REMOTE_PDF_URL = 'https://mozilla.github.io/pdf.js/web/compressed.tracemonkey-pldi-09.pdf';
+
+    function openUrlModal() {
+      dom.urlModal.classList.remove('hidden');
+      setTimeout(() => dom.urlInput.focus(), 50);
+    }
+
+    function closeUrlModal() {
+      dom.urlModal.classList.add('hidden');
+    }
+
+    dom.btnOpenUrl.addEventListener('click', openUrlModal);
+    dom.btnEmptyUrl.addEventListener('click', openUrlModal);
+    dom.btnCancelUrl.addEventListener('click', closeUrlModal);
+
+    dom.btnFillSampleUrl.addEventListener('click', () => {
+      dom.urlInput.value = SAMPLE_REMOTE_PDF_URL;
+      dom.urlInput.focus();
+    });
+
+    async function loadPdfFromUrl(rawUrl) {
+      const trimmedUrl = (rawUrl || '').trim();
+      if (!trimmedUrl) {
+        showToast('Please enter a PDF URL.', 'error');
+        return;
+      }
+
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(trimmedUrl);
+        if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+          throw new Error('Unsupported protocol');
+        }
+      } catch (_) {
+        showToast('Please enter a valid http:// or https:// URL.', 'error');
+        return;
+      }
+
+      closeUrlModal();
+      showToast('Loading PDF from URL...', 'info');
+
+      const derivedName = decodeURIComponent(parsedUrl.pathname.split('/').pop() || 'remote-document.pdf') || 'remote-document.pdf';
+
+      try {
+        // Attempt direct fetch first so we preserve rawPdfBytes for multi-page pdf-lib export
+        const response = await fetch(trimmedUrl, { mode: 'cors' });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        }
+        const arrayBuffer = await response.arrayBuffer();
+        await loadPdfFromBytes(arrayBuffer, derivedName, trimmedUrl);
+      } catch (fetchErr) {
+        console.warn('Direct fetch failed, attempting PDF.js URL loader fallback:', fetchErr);
+        try {
+          const pdfjs = await ensurePdfJsLoaded();
+          const loadingTask = pdfjs.getDocument({ url: trimmedUrl });
+          state.pdfDoc = await loadingTask.promise;
+          state.rawPdfBytes = null; // CORS blocked raw bytes, PNG export still works
+          state.sourceUrl = trimmedUrl;
+          state.fileName = derivedName.replace(/\.pdf$/i, '') + '-annotated.pdf';
+          state.totalPages = state.pdfDoc.numPages;
+          state.currentPage = 1;
+          state.pageStrokes = {};
+          state.pageRedoStacks = {};
+
+          dom.emptyState.classList.add('hidden');
+          dom.canvasStage.classList.remove('hidden');
+          dom.navControls.classList.remove('opacity-50', 'pointer-events-none');
+          dom.drawingControls.classList.remove('opacity-50', 'pointer-events-none');
+          dom.exportControls.classList.remove('opacity-50', 'pointer-events-none');
+
+          await fitPageToWidth();
+          await saveSessionToStorage();
+          showToast(`Loaded remote PDF (${state.totalPages} pages)`, 'success');
+        } catch (pdfErr) {
+          console.error('URL PDF load failed:', pdfErr);
+          showToast('Unable to load PDF from URL (check link or CORS policy).', 'error');
+        }
+      }
+    }
+
+    dom.btnConfirmUrl.addEventListener('click', () => {
+      loadPdfFromUrl(dom.urlInput.value);
+    });
+
+    dom.urlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        loadPdfFromUrl(dom.urlInput.value);
+      } else if (e.key === 'Escape') {
+        closeUrlModal();
+      }
+    });
+
+    /**
+     * Convert pointer/client coordinates into normalized (0..1) coordinates on drawCanvas
+     */
+    function getNormalizedPoint(e) {
+      const rect = dom.drawCanvas.getBoundingClientRect();
+      const x = (e.clientX - rect.left) / Math.max(1, rect.width);
+      const y = (e.clientY - rect.top) / Math.max(1, rect.height);
+      return {
+        x: Math.max(0, Math.min(1, x)),
+        y: Math.max(0, Math.min(1, y))
+      };
+    }
+
+    /**
+     * Multi-touch gesture & pointer state:
+     * - 1 touch / mouse / pen: Freehand drawing (auto-hides toolbar while drawing)
+     * - 2 touches: Smooth 1:1 two-finger pan + pinch zoom
+     * - 3 touches: Horizontal swipe left/right to change PDF page
+     */
+    const gesture = {
+      activePointers: new Map(), // pointerId -> { x, y }
+      mode: 'none',              // 'none' | 'pinch-pan' | 'three-finger-swipe'
+      activeStrokePointerId: null,
+
+      // 2-finger pinch-pan anchors
+      initialPinchDist: 0,
+      initialMidpoint: { x: 0, y: 0 },
+      liveZoomRatio: 1,
+      panX: 0,
+      panY: 0,
+
+      // 3-finger swipe anchors
+      threeFingerStartX: 0,
+      threeFingerStartY: 0,
+      threeFingerTriggered: false
+    };
+
+    // Prevent browser native touch scrolling/zooming inside workspace so gestures are deterministic
+    dom.workspace.addEventListener('touchstart', (e) => {
+      if (state.pdfDoc && e.touches.length >= 1) {
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    dom.workspace.addEventListener('touchmove', (e) => {
+      if (state.pdfDoc && e.touches.length >= 1) {
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    // Touch gesture math helpers
+    function getTouchPointsArray() {
+      return Array.from(gesture.activePointers.values());
+    }
+
+    function getDistance(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function getMidpoint(a, b) {
+      return {
+        x: (a.x + b.x) / 2,
+        y: (a.y + b.y) / 2
+      };
+    }
+
+    /**
+     * Apply or reset live GPU transform on #canvas-stage during 2-finger pan/zoom
+     */
+    function applyStageGestureTransform() {
+      dom.canvasStage.style.transformOrigin = `${gesture.initialMidpoint.x}px ${gesture.initialMidpoint.y}px`;
+      dom.canvasStage.style.transform = `translate3d(${gesture.panX}px, ${gesture.panY}px, 0) scale(${gesture.liveZoomRatio})`;
+    }
+
+    function resetStageGestureTransform() {
+      gesture.liveZoomRatio = 1;
+      gesture.panX = 0;
+      gesture.panY = 0;
+      dom.canvasStage.style.transform = '';
+      dom.canvasStage.style.transformOrigin = '';
+    }
+
+    function cancelActiveStrokeIfAny() {
+      if (state.isDrawing) {
+        state.isDrawing = false;
+        state.currentStroke = null;
+        gesture.activeStrokePointerId = null;
+        redrawAnnotations();
+      }
+    }
+
+    function beginMultiTouchGesture(touchCount) {
+      cancelActiveStrokeIfAny();
+      const pts = getTouchPointsArray();
+
+      if (touchCount === 2 && pts.length >= 2) {
+        gesture.mode = 'pinch-pan';
+        gesture.initialPinchDist = Math.max(10, getDistance(pts[0], pts[1]));
+        const mid = getMidpoint(pts[0], pts[1]);
+        const stageRect = dom.canvasStage.getBoundingClientRect();
+        gesture.initialMidpoint = {
+          x: mid.x - stageRect.left,
+          y: mid.y - stageRect.top
+        };
+        gesture.liveZoomRatio = 1;
+        gesture.panX = 0;
+        gesture.panY = 0;
+        applyStageGestureTransform();
+      } else if (touchCount >= 3 && pts.length >= 3) {
+        resetStageGestureTransform();
+        gesture.mode = 'three-finger-swipe';
+        const avgX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+        const avgY = (pts[0].y + pts[1].y + pts[2].y) / 3;
+        gesture.threeFingerStartX = avgX;
+        gesture.threeFingerStartY = avgY;
+        gesture.threeFingerTriggered = false;
+      }
+    }
+
+    // Start drawing on drawCanvas (1st finger, mouse, or pen)
+    dom.drawCanvas.addEventListener('pointerdown', (e) => {
+      if (!state.pdfDoc) return;
+
+      if (e.pointerType === 'touch') {
+        gesture.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        const count = gesture.activePointers.size;
+        if (count >= 2) {
+          beginMultiTouchGesture(count);
+          return;
+        }
+      }
+
+      if (gesture.mode !== 'none') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      e.preventDefault();
+      state.isDrawing = true;
+      gesture.activeStrokePointerId = e.pointerId;
+      state.currentStroke = {
+        tool: state.tool,
+        color: state.color,
+        size: state.size,
+        points: [getNormalizedPoint(e)]
+      };
+
+      // Auto-hide toolbar while actively drawing
+      setToolbarHidden(true, true);
+      redrawAnnotations();
+    });
+
+    // Track additional touch pointers on workspace for 2-finger pinch/pan & 3-finger page swipe
+    dom.workspace.addEventListener('pointerdown', (e) => {
+      if (!state.pdfDoc || e.pointerType !== 'touch') return;
+      gesture.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const count = gesture.activePointers.size;
+      if (count >= 2) {
+        beginMultiTouchGesture(count);
+      }
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!state.pdfDoc) return;
+
+      if (e.pointerType === 'touch' && gesture.activePointers.has(e.pointerId)) {
+        gesture.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        const pts = getTouchPointsArray();
+
+        if (gesture.mode === 'pinch-pan' && pts.length >= 2) {
+          e.preventDefault();
+          const currentDist = Math.max(10, getDistance(pts[0], pts[1]));
+          const currentMid = getMidpoint(pts[0], pts[1]);
+          const stageRect = dom.canvasStage.getBoundingClientRect();
+          const startScreenMidX = gesture.initialMidpoint.x + stageRect.left;
+          const startScreenMidY = gesture.initialMidpoint.y + stageRect.top;
+
+          gesture.liveZoomRatio = Math.min(2.5, Math.max(0.5, currentDist / gesture.initialPinchDist));
+          gesture.panX = currentMid.x - startScreenMidX;
+          gesture.panY = currentMid.y - startScreenMidY;
+          applyStageGestureTransform();
+          return;
+        }
+
+        if (gesture.mode === 'three-finger-swipe' && pts.length >= 3 && !gesture.threeFingerTriggered) {
+          e.preventDefault();
+          const avgX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+          const avgY = (pts[0].y + pts[1].y + pts[2].y) / 3;
+          const deltaX = avgX - gesture.threeFingerStartX;
+          const deltaY = avgY - gesture.threeFingerStartY;
+
+          if (Math.abs(deltaX) > 75 && Math.abs(deltaX) > Math.abs(deltaY) * 1.35) {
+            gesture.threeFingerTriggered = true;
+            if (deltaX < 0) {
+              // Swiped Left -> Next Page
+              if (state.currentPage < state.totalPages) {
+                state.currentPage++;
+                renderCurrentPage();
+                saveSessionToStorage();
+                showToast(`Page ${state.currentPage} / ${state.totalPages}`, 'info');
+              } else {
+                showToast(`Last page (${state.currentPage} / ${state.totalPages})`, 'info');
+              }
+            } else {
+              // Swiped Right -> Previous Page
+              if (state.currentPage > 1) {
+                state.currentPage--;
+                renderCurrentPage();
+                saveSessionToStorage();
+                showToast(`Page ${state.currentPage} / ${state.totalPages}`, 'info');
+              } else {
+                showToast(`First page (1 / ${state.totalPages})`, 'info');
+              }
+            }
+          }
+          return;
+        }
+      }
+
+      // Single-pointer Freehand Drawing (works even if finger drifts slightly outside canvas edge)
+      if (state.isDrawing && state.currentStroke && gesture.mode === 'none' && e.pointerId === gesture.activeStrokePointerId) {
+        const pt = getNormalizedPoint(e);
+        state.currentStroke.points.push(pt);
+        redrawAnnotations();
+      }
+    });
+
+    async function handlePointerEnd(e) {
+      if (e.pointerType === 'touch') {
+        gesture.activePointers.delete(e.pointerId);
+
+        if (gesture.mode === 'pinch-pan' && gesture.activePointers.size < 2) {
+          // Commit the pinched zoom scale & apply pan offset via workspace scroll
+          const committedRatio = gesture.liveZoomRatio;
+          const finalPanX = gesture.panX;
+          const finalPanY = gesture.panY;
+          resetStageGestureTransform();
+
+          const nextScale = Math.min(3.0, Math.max(0.4, Math.round(state.scale * committedRatio * 100) / 100));
+          if (Math.abs(nextScale - state.scale) > 0.005) {
+            state.scale = nextScale;
+            await renderCurrentPage();
+          }
+
+          // Translate finger pan into workspace scroll cleanly after transform resets
+          dom.workspace.scrollLeft = Math.max(0, dom.workspace.scrollLeft - finalPanX);
+          dom.workspace.scrollTop = Math.max(0, dom.workspace.scrollTop - finalPanY);
+          saveSessionToStorage();
+
+          if (gesture.activePointers.size === 0) gesture.mode = 'none';
+          return;
+        }
+
+        if (gesture.activePointers.size === 0) {
+          gesture.mode = 'none';
+          gesture.threeFingerTriggered = false;
+        }
+      }
+
+      // Finalize single-pointer stroke
+      if (state.isDrawing && state.currentStroke && e.pointerId === gesture.activeStrokePointerId) {
+        state.isDrawing = false;
+        gesture.activeStrokePointerId = null;
+
+        if (!state.pageStrokes[state.currentPage]) {
+          state.pageStrokes[state.currentPage] = [];
+        }
+        state.pageStrokes[state.currentPage].push(state.currentStroke);
+        state.pageRedoStacks[state.currentPage] = [];
+        state.currentStroke = null;
+
+        redrawAnnotations();
+        updateNavUI();
+        saveSessionToStorage();
+      }
+    }
+
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
+
+    // Undo / Redo / Clear Page
+    function undo() {
+      const strokes = state.pageStrokes[state.currentPage];
+      if (!strokes || strokes.length === 0) return;
+      if (!state.pageRedoStacks[state.currentPage]) {
+        state.pageRedoStacks[state.currentPage] = [];
+      }
+      state.pageRedoStacks[state.currentPage].push(strokes.pop());
+      redrawAnnotations();
+      updateNavUI();
+      saveSessionToStorage();
+    }
+
+    function redo() {
+      const redoStack = state.pageRedoStacks[state.currentPage];
+      if (!redoStack || redoStack.length === 0) return;
+      if (!state.pageStrokes[state.currentPage]) {
+        state.pageStrokes[state.currentPage] = [];
+      }
+      state.pageStrokes[state.currentPage].push(redoStack.pop());
+      redrawAnnotations();
+      updateNavUI();
+      saveSessionToStorage();
+    }
+
+    dom.btnUndo.addEventListener('click', undo);
+    dom.btnRedo.addEventListener('click', redo);
+
+    dom.btnClearPage.addEventListener('click', () => {
+      const strokes = state.pageStrokes[state.currentPage];
+      if (!strokes || strokes.length === 0) {
+        showToast('Current page has no drawings to clear.', 'info');
+        return;
+      }
+      dom.confirmModal.classList.remove('hidden');
+    });
+
+    dom.btnCancelClear.addEventListener('click', () => {
+      dom.confirmModal.classList.add('hidden');
+    });
+
+    dom.btnConfirmClear.addEventListener('click', () => {
+      const strokes = state.pageStrokes[state.currentPage];
+      if (strokes && strokes.length > 0) {
+        if (!state.pageRedoStacks[state.currentPage]) {
+          state.pageRedoStacks[state.currentPage] = [];
+        }
+        while (strokes.length > 0) {
+          state.pageRedoStacks[state.currentPage].push(strokes.pop());
+        }
+        redrawAnnotations();
+        updateNavUI();
+        saveSessionToStorage();
+        showToast('Page annotations cleared.', 'info');
+      }
+      dom.confirmModal.classList.add('hidden');
+    });
+
+    // Keyboard Shortcuts (Ctrl+Z / Ctrl+Y / H for Toolbar / F for Fullscreen)
+    window.addEventListener('keydown', (e) => {
+      const tag = document.activeElement?.tagName?.toLowerCase();
+      const isTyping = tag === 'input' || tag === 'textarea';
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        if (isTyping) return;
+        e.preventDefault();
+        if (e.shiftKey) {
+          redo();
+        } else {
+          undo();
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        if (isTyping) return;
+        e.preventDefault();
+        redo();
+        return;
+      }
+
+      if (!isTyping && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setToolbarHidden(!state.toolbarHidden, false);
+        return;
+      }
+
+      if (!isTyping && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleFullscreen();
+      }
+    });
+
+    // Page Navigation & Zoom Controls
+    dom.btnPrevPage.addEventListener('click', async () => {
+      if (state.currentPage > 1) {
+        state.currentPage--;
+        await renderCurrentPage();
+        saveSessionToStorage();
+      }
+    });
+
+    dom.btnNextPage.addEventListener('click', async () => {
+      if (state.currentPage < state.totalPages) {
+        state.currentPage++;
+        await renderCurrentPage();
+        saveSessionToStorage();
+      }
+    });
+
+    dom.btnZoomIn.addEventListener('click', async () => {
+      state.scale = Math.min(3.0, Math.round((state.scale + 0.2) * 100) / 100);
+      await renderCurrentPage();
+      saveSessionToStorage();
+    });
+
+    dom.btnZoomOut.addEventListener('click', async () => {
+      state.scale = Math.max(0.4, Math.round((state.scale - 0.2) * 100) / 100);
+      await renderCurrentPage();
+      saveSessionToStorage();
+    });
+
+    dom.btnFitWidth.addEventListener('click', async () => {
+      await fitPageToWidth();
+      saveSessionToStorage();
+    });
+
+    // File Input & Drag-and-Drop Handlers
+    dom.btnOpenFile.addEventListener('click', () => dom.fileInput.click());
+    dom.btnEmptyOpen.addEventListener('click', () => dom.fileInput.click());
+
+    dom.fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const buffer = await file.arrayBuffer();
+        await loadPdfFromBytes(buffer, file.name, null);
+      } catch (err) {
+        console.error('File read error:', err);
+        showToast('Failed to read selected file.', 'error');
+      } finally {
+        e.target.value = '';
+      }
+    });
+
+    // Drag and Drop onto Workspace
+    dom.workspace.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dom.dropOverlay.classList.remove('hidden');
+    });
+
+    dom.workspace.addEventListener('dragleave', (e) => {
+      if (!dom.workspace.contains(e.relatedTarget)) {
+        dom.dropOverlay.classList.add('hidden');
+      }
+    });
+
+    dom.workspace.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dom.dropOverlay.classList.add('hidden');
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+        showToast('Please drop a valid PDF file.', 'error');
+        return;
+      }
+      try {
+        const buffer = await file.arrayBuffer();
+        await loadPdfFromBytes(buffer, file.name, null);
+      } catch (err) {
+        console.error('Drop read error:', err);
+        showToast('Failed to read dropped PDF.', 'error');
+      }
+    });
+
+    // Sample PDF Generator (creates a multi-page sample PDF in memory with pdf-lib)
+    async function generateSamplePdf() {
+      try {
+        const lib = await ensurePdfLibLoaded();
+        if (!lib) {
+          showToast('PDF library could not be loaded to generate sample PDF.', 'error');
+          return;
+        }
+        const { PDFDocument, rgb, StandardFonts } = lib;
+        const pdfDoc = await PDFDocument.create();
+        const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+        const page1 = pdfDoc.addPage([612, 792]);
+        page1.drawRectangle({ x: 0, y: 712, width: 612, height: 80, color: rgb(0.11, 0.14, 0.23) });
+        page1.drawText('SAMPLE ENGINEERING & DESIGN SHEET', {
+          x: 42, y: 745, size: 18, font: fontBold, color: rgb(1, 1, 1)
+        });
+        page1.drawText('Page 1 of 2 — Use Pen, Highlighter, or Eraser to annotate directly on this page.', {
+          x: 42, y: 675, size: 12, font: fontRegular, color: rgb(0.25, 0.25, 0.3)
+        });
+        page1.drawRectangle({
+          x: 42, y: 420, width: 528, height: 220,
+          borderColor: rgb(0.7, 0.75, 0.85), borderWidth: 1.5, color: rgb(0.97, 0.98, 1)
+        });
+        page1.drawText('Sketch / Markup Zone A', {
+          x: 60, y: 612, size: 13, font: fontBold, color: rgb(0.3, 0.35, 0.45)
+        });
+
+        const page2 = pdfDoc.addPage([612, 792]);
+        page2.drawRectangle({ x: 0, y: 712, width: 612, height: 80, color: rgb(0.06, 0.35, 0.32) });
+        page2.drawText('PROJECT REVIEW CHECKLIST — PAGE 2', {
+          x: 42, y: 745, size: 18, font: fontBold, color: rgb(1, 1, 1)
+        });
+        const items = [
+          '[  ] Verify layout margins and typography alignment',
+          '[  ] Highlight key sections requiring stakeholder sign-off',
+          '[  ] Add handwritten notes or corrections before exporting'
+        ];
+        items.forEach((line, idx) => {
+          page2.drawText(line, {
+            x: 50, y: 650 - idx * 36, size: 13, font: fontRegular, color: rgb(0.18, 0.2, 0.24)
+          });
+        });
+
+        const bytes = await pdfDoc.save();
+        await loadPdfFromBytes(bytes.buffer, 'sample-worksheet.pdf', null);
+      } catch (err) {
+        console.error('Sample PDF error:', err);
+        showToast('Could not generate sample PDF.', 'error');
+      }
+    }
+
+    dom.btnSamplePdf.addEventListener('click', generateSamplePdf);
+    dom.btnEmptySample.addEventListener('click', generateSamplePdf);
+
+    // Export Current Page as PNG
+    dom.btnExportPng.addEventListener('click', () => {
+      if (!state.pdfDoc) return;
+      try {
+        const exportCanvas = document.createElement('canvas');
+        exportCanvas.width = dom.pdfCanvas.width;
+        exportCanvas.height = dom.pdfCanvas.height;
+        const ctx = exportCanvas.getContext('2d');
+        ctx.drawImage(dom.pdfCanvas, 0, 0);
+        ctx.drawImage(dom.drawCanvas, 0, 0);
+
+        exportCanvas.toBlob((blob) => {
+          if (!blob) {
+            showToast('Failed to export PNG.', 'error');
+            return;
+          }
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${state.fileName.replace(/\.pdf$/i, '')}-page-${state.currentPage}.png`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showToast(`Exported Page ${state.currentPage} as PNG`, 'success');
+        }, 'image/png');
+      } catch (err) {
+        console.error('PNG export error:', err);
+        showToast('Error exporting PNG.', 'error');
+      }
+    });
+
+    // Export Full PDF with Annotations Merged via pdf-lib
+    dom.btnExportPdf.addEventListener('click', async () => {
+      if (!state.pdfDoc) return;
+      if (!state.rawPdfBytes) {
+        showToast('Multi-page PDF export requires a local or CORS-accessible PDF. Use PNG export for this URL.', 'info');
+        return;
+      }
+
+      try {
+        const lib = await ensurePdfLibLoaded();
+        if (!lib) {
+          showToast('PDF library could not be loaded for PDF export.', 'error');
+          return;
+        }
+        showToast('Rendering annotated pages into PDF...', 'info');
+        const { PDFDocument } = lib;
+        const pdfDoc = await PDFDocument.load(state.rawPdfBytes.slice(0));
+        const pages = pdfDoc.getPages();
+
+        for (let i = 0; i < pages.length; i++) {
+          const pageNum = i + 1;
+          const strokes = state.pageStrokes[pageNum];
+          if (!strokes || strokes.length === 0) continue;
+
+          const pdfPage = pages[i];
+          const { width, height } = pdfPage.getSize();
+
+          // Render strokes onto an offscreen canvas matching PDF page aspect ratio at 2x resolution
+          const renderScale = 2;
+          const offscreen = document.createElement('canvas');
+          offscreen.width = Math.round(width * renderScale);
+          offscreen.height = Math.round(height * renderScale);
+          const octx = offscreen.getContext('2d');
+
+          for (const stroke of strokes) {
+            if (!stroke.points || stroke.points.length === 0) continue;
+            octx.save();
+            octx.lineCap = 'round';
+            octx.lineJoin = 'round';
+
+            if (stroke.tool === 'eraser') {
+              octx.globalCompositeOperation = 'destination-out';
+              octx.strokeStyle = 'rgba(0,0,0,1)';
+              octx.lineWidth = stroke.size * renderScale * 1.6;
+              octx.globalAlpha = 1;
+            } else if (stroke.tool === 'highlighter') {
+              octx.globalCompositeOperation = 'source-over';
+              octx.strokeStyle = stroke.color;
+              octx.lineWidth = stroke.size * renderScale * 3.2;
+              octx.globalAlpha = 0.35;
+            } else {
+              octx.globalCompositeOperation = 'source-over';
+              octx.strokeStyle = stroke.color;
+              octx.lineWidth = stroke.size * renderScale;
+              octx.globalAlpha = 1;
+            }
+
+            octx.beginPath();
+            const first = stroke.points[0];
+            octx.moveTo(first.x * offscreen.width, first.y * offscreen.height);
+
+            if (stroke.points.length === 1) {
+              octx.lineTo(first.x * offscreen.width + 0.01, first.y * offscreen.height + 0.01);
+            } else {
+              for (let p = 1; p < stroke.points.length; p++) {
+                const pt = stroke.points[p];
+                octx.lineTo(pt.x * offscreen.width, pt.y * offscreen.height);
+              }
+            }
+            octx.stroke();
+            octx.restore();
+          }
+
+          const pngDataUrl = offscreen.toDataURL('image/png');
+          const pngBytes = await fetch(pngDataUrl).then(res => res.arrayBuffer());
+          const embeddedImage = await pdfDoc.embedPng(pngBytes);
+
+          pdfPage.drawImage(embeddedImage, {
+            x: 0,
+            y: 0,
+            width: width,
+            height: height
+          });
+        }
+
+        const mergedPdfBytes = await pdfDoc.save();
+        const blob = new Blob([mergedPdfBytes], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = state.fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('Exported annotated PDF successfully!', 'success');
+      } catch (err) {
+        console.error('PDF export error:', err);
+        showToast('Failed to export annotated PDF.', 'error');
+      }
+    });
+
+    // Re-fit on window resize if no explicit zoom was overridden or keep clean layout
+    let resizeTimeout;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimeout);
+      resizeTimeout = setTimeout(() => {
+        if (state.pdfDoc) {
+          renderCurrentPage();
+        }
+      }, 200);
+    });
+
+    // Initialize UI preview dot and restore last opened PDF + drawings if saved
+    updateSizePreview();
+    async function initSession() {
+      try {
+        await ensurePdfJsLoaded();
+        await loadSavedSession();
+      } catch (err) {
+        console.warn('Initialization notice:', err);
+      }
+    }
+    initSession();
+  </script>
+</body>
+</html>
