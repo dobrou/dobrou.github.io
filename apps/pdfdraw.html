@@ -1,108 +1,409 @@
-<!-- PDF.js & pdf-lib via CDNs with fallback handling -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PDF Annotator & Drawing Studio</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <!-- PDF.js (v3.11.174 stable UMD build) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+  <!-- pdf-lib (v1.17.1 for exporting multi-page annotated PDF & generating sample PDF) -->
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
 
   <script>
-    /*
-     * =========================================================================
-     * APPLICATION PLAN & ARCHITECTURE NODES
-     * =========================================================================
-     * [Node 1: PDF Ingestion & Session Persistence]
-     *   - Load PDFs from local files, drag-and-drop, remote URLs, or sample generator
-     *   - Persist last opened document, page, zoom, and strokes in IndexedDB
-     *
-     * [Node 2: Dual-Canvas Rendering & Zoom Engine]
-     *   - Render PDF pages on the base canvas via PDF.js at dynamic zoom scales
-     *   - Overlay normalized (0..1) vector strokes on the drawing canvas for crisp scaling
-     *
-     * [Node 3: Drawing Tools & Stroke History]
-     *   - Support Pen, Highlighter, and Eraser with custom color and brush size controls
-     *   - Maintain per-page Undo/Redo stacks and page-clear confirmation flow
-     *
-     * [Node 4: Multi-Touch Gestures & Overlay HUD]
-     *   - Handle 1-finger freehand drawing, 2-finger pinch/pan, and 3-finger page swipes
-     *   - Keep the transparent toolbar overlaid without shifting the workspace, with
-     *     auto-hide while drawing and quick Fullscreen / Toolbar restore controls
-     *
-     * [Node 5: Annotated Export]
-     *   - Export current page as a composited PNG or all pages as a merged PDF via pdf-lib
-     * =========================================================================
-     */
-
-    // Helper to dynamically load a script tag and await its load/error event
-    function loadScriptTag(src) {
-      return new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = src;
-        script.async = true;
-        script.crossOrigin = 'anonymous';
-        script.referrerPolicy = 'no-referrer';
-        script.onload = () => resolve(true);
-        script.onerror = () => reject(new Error(`Failed to load script: ${src}`));
-        document.head.appendChild(script);
-      });
-    }
-
-    // Ensure pdfjsLib is available, trying fallback CDNs if needed
-    async function ensurePdfJsLoaded() {
-      if (window.pdfjsLib) {
-        if (window.pdfjsLib.GlobalWorkerOptions) {
-          window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-        }
-        return window.pdfjsLib;
-      }
-
-      const pdfJsCandidates = [
-        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
-        'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js',
-        'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js'
-      ];
-
-      for (const url of pdfJsCandidates) {
-        try {
-          await loadScriptTag(url);
-          if (window.pdfjsLib) {
-            if (window.pdfjsLib.GlobalWorkerOptions) {
-              window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-                url.endsWith('pdf.min.js')
-                  ? url.replace(/pdf\.min\.js$/, 'pdf.worker.min.js')
-                  : 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-            }
-            return window.pdfjsLib;
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'sans-serif'],
+          },
+          colors: {
+            workspace: '#18181b',
+            toolbar: '#27272a',
+            panel: '#3f3f46',
           }
-        } catch (_) {
-          // Try next CDN mirror
         }
       }
+    };
+  </script>
 
-      throw new Error('PDF.js library could not be loaded from available CDNs.');
+  <style>
+    /* Custom scrollbar for dark workspace */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #18181b;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #3f3f46;
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #52525b;
     }
 
-    // Ensure PDFLib is available for sample generation and PDF export
-    async function ensurePdfLibLoaded() {
-      if (window.PDFLib) return window.PDFLib;
-      const pdfLibCandidates = [
-        'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js',
-        'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
-        'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js'
-      ];
-      for (const url of pdfLibCandidates) {
-        try {
-          await loadScriptTag(url);
-          if (window.PDFLib) return window.PDFLib;
-        } catch (_) {
-          // Try next CDN mirror
-        }
-      }
-      return null;
+    /* Prevent pull-to-refresh or browser touch scrolling while drawing on canvas */
+    #draw-canvas, #workspace-container {
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
     }
 
-    // Safe initial worker configuration if pdfjsLib is already present
-    if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    /* Custom range slider styling */
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
     }
+    input[type="range"]::-webkit-slider-runnable-track {
+      background: #52525b;
+      height: 6px;
+      border-radius: 999px;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      margin-top: -5px;
+      background-color: #3b82f6;
+      height: 16px;
+      width: 16px;
+      border-radius: 50%;
+      border: 2px solid #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+      transition: transform 0.1s ease;
+    }
+    input[type="range"]::-webkit-slider-thumb:hover {
+      transform: scale(1.15);
+    }
+  </style>
+</head>
+<body class="bg-workspace text-zinc-100 font-sans h-screen flex flex-col overflow-hidden select-none">
+
+  <!-- Top Navigation & Tool Header (Icon-Only Transparent Buttons, Auto-Hides While Drawing) -->
+  <header id="main-toolbar" class="bg-zinc-900/45 backdrop-blur-xs border-b border-white/10 px-2 py-1 flex flex-wrap items-center justify-between gap-1.5 z-30 transition-all duration-200">
+    
+    <!-- Group 1: Brand & File Actions -->
+    <div class="flex items-center gap-1">
+      <div class="flex items-center gap-1 pr-1 border-r border-white/10">
+        <div class="w-5 h-5 rounded bg-blue-600/80 flex items-center justify-center">
+          <svg class="w-3 h-3 text-white" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+          </svg>
+        </div>
+      </div>
+
+      <!-- Load PDF File Button (Icon-only, transparent) -->
+      <label for="pdf-file-input" title="Load Local PDF File" aria-label="Load Local PDF File" class="cursor-pointer bg-transparent hover:bg-white/10 active:bg-white/15 text-sky-400 p-1.5 rounded-md flex items-center justify-center transition">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+        </svg>
+      </label>
+      <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" class="hidden" />
+
+      <!-- Load PDF from URL Button (Icon-only, transparent) -->
+      <button id="btn-open-url-modal" title="Load PDF from Web URL" aria-label="Load PDF from Web URL" class="bg-transparent hover:bg-white/10 active:bg-white/15 text-sky-400 p-1.5 rounded-md flex items-center justify-center transition">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+        </svg>
+      </button>
+
+      <!-- Generate Sample PDF Quick Action (Icon-only, transparent) -->
+      <button id="btn-sample-pdf" title="Load a multi-page sample PDF" aria-label="Load a multi-page sample PDF" class="bg-transparent hover:bg-white/10 active:bg-white/15 text-amber-400 p-1.5 rounded-md transition hidden 2xl:flex items-center justify-center">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- Group 2: Page Navigation & Zoom Controls -->
+    <div id="nav-controls" class="flex items-center gap-0.5 bg-transparent px-1 py-0.5 rounded-lg border border-white/10 opacity-50 pointer-events-none transition-opacity">
+      <button id="btn-prev-page" title="Previous Page" aria-label="Previous Page" class="p-1 rounded bg-transparent hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+        </svg>
+      </button>
+
+      <span id="page-indicator" class="text-[11px] font-medium px-1 min-w-[42px] text-center text-zinc-200">
+        0/0
+      </span>
+
+      <button id="btn-next-page" title="Next Page" aria-label="Next Page" class="p-1 rounded bg-transparent hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+        </svg>
+      </button>
+
+      <div class="h-3.5 w-[1px] bg-white/10 mx-0.5 hidden sm:block"></div>
+
+      <!-- Zoom Out -->
+      <button id="btn-zoom-out" title="Zoom Out" aria-label="Zoom Out" class="p-1 rounded bg-transparent hover:bg-white/10 transition hidden sm:inline-flex">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM13 10H7" />
+        </svg>
+      </button>
+
+      <span id="zoom-indicator" class="text-[11px] font-mono text-zinc-200 w-8 text-center hidden sm:inline">100%</span>
+
+      <!-- Zoom In -->
+      <button id="btn-zoom-in" title="Zoom In" aria-label="Zoom In" class="p-1 rounded bg-transparent hover:bg-white/10 transition hidden sm:inline-flex">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM10 7v3m0 0v3m0-3h3m-3 0H7" />
+        </svg>
+      </button>
+
+      <!-- Fit Width (Icon-only, transparent) -->
+      <button id="btn-fit-width" title="Fit Page to Width" aria-label="Fit Page to Width" class="p-1 rounded bg-transparent hover:bg-white/10 text-zinc-200 transition">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- Group 4: Export, Fullscreen & Hide Toolbar Controls -->
+    <div class="flex items-center gap-1 order-2 lg:order-3">
+      <div id="export-controls" class="flex items-center gap-1 opacity-50 pointer-events-none transition-opacity">
+        <button id="btn-export-png" title="Download Current Annotated Page as PNG" aria-label="Export PNG" class="bg-transparent hover:bg-white/10 active:bg-white/15 text-emerald-400 p-1.5 rounded-md flex items-center justify-center transition">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+          </svg>
+        </button>
+
+        <button id="btn-export-pdf" title="Download Full Multi-Page Annotated PDF" aria-label="Export PDF" class="bg-transparent hover:bg-white/10 active:bg-white/15 text-emerald-400 p-1.5 rounded-md flex items-center justify-center transition">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Fullscreen Toggle Button -->
+      <button id="btn-fullscreen" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen" class="p-1.5 rounded-md bg-transparent hover:bg-white/10 text-zinc-200 transition">
+        <svg id="icon-fs-enter" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+        </svg>
+        <svg id="icon-fs-exit" class="w-4 h-4 hidden text-amber-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 9V4.5M9 9H4.5M9 9L3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5l5.25 5.25" />
+        </svg>
+      </button>
+
+      <!-- Hide Toolbar Button -->
+      <button id="btn-hide-toolbar" title="Hide Toolbar (H)" aria-label="Hide Toolbar" class="p-1.5 rounded-md bg-transparent hover:bg-white/10 text-zinc-200 transition">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- Group 3: Drawing Tools, Colors & Brush Size -->
+    <div id="drawing-controls" class="w-full lg:w-auto order-3 lg:order-2 flex flex-wrap items-center justify-between sm:justify-center gap-1.5 bg-transparent px-2 py-1 rounded-lg border border-white/10 opacity-50 pointer-events-none transition-opacity">
+      
+      <!-- Tools: Pen, Highlighter, Eraser -->
+      <div class="flex items-center gap-0.5">
+        <button id="tool-pen" data-tool="pen" title="Pen Tool" aria-label="Pen Tool" class="tool-btn p-1.5 rounded-md bg-blue-600/35 ring-1 ring-blue-400/60 text-white transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+          </svg>
+        </button>
+
+        <button id="tool-highlighter" data-tool="highlighter" title="Highlighter (Semi-transparent)" aria-label="Highlighter" class="tool-btn p-1.5 rounded-md bg-transparent text-zinc-300 hover:bg-white/10 transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
+          </svg>
+        </button>
+
+        <button id="tool-eraser" data-tool="eraser" title="Eraser (Erases ink only)" aria-label="Eraser" class="tool-btn p-1.5 rounded-md bg-transparent text-zinc-300 hover:bg-white/10 transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="h-4 w-[1px] bg-white/10"></div>
+
+      <!-- Color Swatches + Custom Color Picker -->
+      <div class="flex items-center gap-1" id="color-palette">
+        <button data-color="#111827" title="Black" aria-label="Black" class="color-swatch w-4 h-4 rounded-full bg-[#111827] ring-2 ring-white ring-offset-1 ring-offset-zinc-900 transition transform scale-110"></button>
+        <button data-color="#ef4444" title="Red" aria-label="Red" class="color-swatch w-4 h-4 rounded-full bg-[#ef4444] hover:scale-110 transition"></button>
+        <button data-color="#3b82f6" title="Blue" aria-label="Blue" class="color-swatch w-4 h-4 rounded-full bg-[#3b82f6] hover:scale-110 transition"></button>
+        <button data-color="#22c55e" title="Green" aria-label="Green" class="color-swatch w-4 h-4 rounded-full bg-[#22c55e] hover:scale-110 transition"></button>
+        <button data-color="#facc15" title="Yellow" aria-label="Yellow" class="color-swatch w-4 h-4 rounded-full bg-[#facc15] hover:scale-110 transition"></button>
+        <button data-color="#f97316" title="Orange" aria-label="Orange" class="color-swatch w-4 h-4 rounded-full bg-[#f97316] hover:scale-110 transition hidden sm:inline-block"></button>
+        <button data-color="#a855f7" title="Purple" aria-label="Purple" class="color-swatch w-4 h-4 rounded-full bg-[#a855f7] hover:scale-110 transition hidden sm:inline-block"></button>
+
+        <!-- Custom HTML Color Picker -->
+        <label title="Custom Color" aria-label="Custom Color" class="relative w-4 h-4 rounded-full overflow-hidden border border-white/30 cursor-pointer flex items-center justify-center bg-gradient-to-tr from-pink-500 via-amber-400 to-cyan-400 hover:scale-110 transition">
+          <input id="custom-color-picker" type="color" value="#111827" class="opacity-0 absolute inset-0 w-full h-full cursor-pointer" />
+        </label>
+      </div>
+
+      <div class="h-4 w-[1px] bg-white/10"></div>
+
+      <!-- Pen Size Slider & Live Preview -->
+      <div class="flex items-center gap-1">
+        <div class="w-5 h-5 rounded bg-transparent border border-white/15 flex items-center justify-center shrink-0" title="Stroke Diameter Preview">
+          <span id="size-preview-dot" class="rounded-full block transition-all duration-75" style="width: 4px; height: 4px; background-color: #111827;"></span>
+        </div>
+        <input id="pen-size-slider" type="range" min="1" max="30" value="4" class="w-14 sm:w-20" title="Pen Size (1px - 30px)" />
+        <span id="pen-size-label" class="text-[11px] font-mono text-zinc-200 w-6 text-right">4px</span>
+      </div>
+
+      <div class="h-4 w-[1px] bg-white/10"></div>
+
+      <!-- Undo, Redo, Clear Page (Icon-only, transparent) -->
+      <div class="flex items-center gap-0.5">
+        <button id="btn-undo" title="Undo (Ctrl+Z)" aria-label="Undo" disabled class="p-1 rounded bg-transparent text-zinc-200 hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6" />
+          </svg>
+        </button>
+
+        <button id="btn-redo" title="Redo (Ctrl+Y)" aria-label="Redo" disabled class="p-1 rounded bg-transparent text-zinc-200 hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 10h-10a8 8 0 00-8 8v2M21 10l-6 6m6-6l-6-6" />
+          </svg>
+        </button>
+
+        <button id="btn-clear-page" title="Clear All Drawings on Current Page" aria-label="Clear Page" class="p-1 rounded bg-transparent text-rose-400 hover:bg-rose-500/15 transition">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Floating Restore / Fullscreen Exit Pill (Transparent glass pill when toolbar is hidden or in fullscreen) -->
+  <div id="floating-hud" class="hidden fixed top-3 right-3 z-40 flex items-center gap-1 bg-zinc-900/45 hover:bg-zinc-900/75 backdrop-blur-xs border border-white/15 px-2 py-1 rounded-full transition">
+    <button id="btn-show-toolbar" title="Show Toolbar (H)" aria-label="Show Toolbar" class="text-zinc-200 hover:text-white flex items-center justify-center p-1 rounded-full bg-transparent hover:bg-white/10 transition">
+      <svg class="w-4 h-4 text-blue-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+      </svg>
+    </button>
+    <div id="hud-divider" class="hidden h-3.5 w-[1px] bg-white/15"></div>
+    <button id="btn-hud-exit-fs" title="Exit Fullscreen (F / Esc)" aria-label="Exit Fullscreen" class="hidden text-amber-400 hover:text-amber-300 flex items-center justify-center p-1 rounded-full bg-transparent hover:bg-white/10 transition">
+      <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M9 9V4.5M9 9H4.5M9 9L3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5l5.25 5.25" />
+      </svg>
+    </button>
+  </div>
+
+  <!-- Main Workspace Area -->
+  <main id="workspace-container" class="relative flex-1 overflow-auto bg-workspace flex justify-center items-start p-3 sm:p-6">
+    
+    <!-- Drag-and-Drop Overlay Highlight -->
+    <div id="drop-overlay" class="hidden fixed inset-0 bg-blue-600/20 backdrop-blur-xs border-4 border-dashed border-blue-400 z-50 flex flex-col items-center justify-center pointer-events-none">
+      <div class="bg-zinc-900/90 px-8 py-6 rounded-2xl shadow-2xl text-center border border-zinc-700">
+        <svg class="w-12 h-12 text-blue-400 mx-auto mb-3 animate-bounce" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+        </svg>
+        <p class="text-lg font-semibold text-white">Drop your PDF file here</p>
+        <p class="text-xs text-zinc-400 mt-1">Release to open and start annotating</p>
+      </div>
+    </div>
+
+    <!-- Empty / Placeholder Welcome State -->
+    <div id="empty-state" class="my-auto max-w-lg w-full bg-toolbar/80 border border-zinc-700/80 rounded-2xl p-8 text-center shadow-2xl">
+      <div class="w-16 h-16 rounded-2xl bg-blue-600/15 border border-blue-500/30 text-blue-400 flex items-center justify-center mx-auto mb-5">
+        <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 13h6m-3-3v6m5 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+        </svg>
+      </div>
+      <h1 class="text-xl font-bold text-white mb-2">Load a PDF to Start Drawing</h1>
+      <p class="text-sm text-zinc-400 mb-6 leading-relaxed">
+        Drag and drop any local <code class="text-zinc-200 bg-zinc-800 px-1.5 py-0.5 rounded">.pdf</code> file, load from a direct URL, or try our instant sample PDF.
+      </p>
+
+      <div class="flex flex-col sm:flex-row items-center justify-center gap-2.5">
+        <label for="pdf-file-input" class="w-full sm:w-auto cursor-pointer bg-blue-600 hover:bg-blue-500 text-white font-medium text-sm px-4 py-2.5 rounded-xl flex items-center justify-center gap-2 transition shadow-md">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+          </svg>
+          <span>Choose File</span>
+        </label>
+
+        <button id="btn-empty-url" class="w-full sm:w-auto bg-zinc-700 hover:bg-zinc-600 text-zinc-100 font-medium text-sm px-4 py-2.5 rounded-xl flex items-center justify-center gap-2 transition">
+          <svg class="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+          </svg>
+          <span>Load URL</span>
+        </button>
+
+        <button id="btn-empty-sample" class="w-full sm:w-auto bg-zinc-700 hover:bg-zinc-600 text-zinc-100 font-medium text-sm px-4 py-2.5 rounded-xl flex items-center justify-center gap-2 transition">
+          <svg class="w-4 h-4 text-amber-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+          </svg>
+          <span>Sample PDF</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Dual-Canvas Stage Wrapper (PDF Bottom Layer + Drawing Top Layer) -->
+    <div id="canvas-stage" class="hidden relative bg-white rounded-sm shadow-[0_20px_50px_rgba(0,0,0,0.65)] origin-top-left">
+      <!-- Bottom Layer: Rendered PDF Page -->
+      <canvas id="pdf-canvas" class="block pointer-events-none"></canvas>
+      <!-- Top Layer: Interactive Transparent Drawing Surface -->
+      <canvas id="draw-canvas" class="absolute inset-0 cursor-crosshair"></canvas>
+    </div>
+
+  </main>
+
+  <!-- Toast / Status Notification Banner (Replaces alert/confirm) -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- Load PDF from URL Modal -->
+  <div id="url-modal" class="hidden fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+    <div class="bg-toolbar border border-zinc-700 rounded-2xl max-w-md w-full p-6 shadow-2xl">
+      <h3 class="text-base font-semibold text-white mb-1">Load PDF from URL</h3>
+      <p class="text-xs text-zinc-400 mb-4">Enter a direct link to a PDF file (must allow CORS access).</p>
+      
+      <form id="url-load-form" class="space-y-3">
+        <input id="pdf-url-input" type="url" required placeholder="https://example.com/document.pdf" class="w-full bg-zinc-900 border border-zinc-700 focus:border-blue-500 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500" />
+        
+        <div class="flex items-center justify-between text-xs">
+          <button type="button" id="btn-fill-sample-url" class="text-sky-400 hover:text-sky-300 underline underline-offset-2">
+            Use sample public PDF URL
+          </button>
+          <span class="text-zinc-500">Mozilla PDF.js demo</span>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" id="btn-cancel-url" class="px-4 py-2 rounded-lg text-xs font-medium bg-zinc-700 hover:bg-zinc-600 text-zinc-200 transition">Cancel</button>
+          <button type="submit" id="btn-submit-url" class="px-4 py-2 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white transition flex items-center gap-1.5">
+            <span>Load PDF</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal for Clear Page -->
+  <div id="confirm-modal" class="hidden fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+    <div class="bg-toolbar border border-zinc-700 rounded-2xl max-w-sm w-full p-6 shadow-2xl">
+      <h3 class="text-base font-semibold text-white mb-1">Clear Page Annotations?</h3>
+      <p class="text-xs text-zinc-400 mb-5">This will remove all drawings on the current page. You can still use Undo if needed.</p>
+      <div class="flex justify-end gap-2">
+        <button id="btn-cancel-clear" class="px-4 py-2 rounded-lg text-xs font-medium bg-zinc-700 hover:bg-zinc-600 text-zinc-200 transition">Cancel</button>
+        <button id="btn-confirm-clear" class="px-4 py-2 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white transition">Clear Page</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Configure PDF.js worker
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
     /**
      * Application State
@@ -112,7 +413,6 @@
     const state = {
       pdfDoc: null,               // PDF.js document proxy
       rawPdfBytes: null,          // ArrayBuffer of loaded PDF for pdf-lib export
-      sourceUrl: null,            // Remote URL if loaded via URL
       fileName: 'annotated.pdf',
       currentPage: 1,
       totalPages: 0,
@@ -121,50 +421,74 @@
 
       // Active Drawing Tool Settings
       tool: 'pen',                // 'pen' | 'highlighter' | 'eraser'
-      color: '#ef4444',           // Default red pen
-      size: 4,                    // Brush size in px (at base scale)
+      color: '#111827',
+      size: 4,                    // Base stroke width in px at scale 1.0
 
-      // Per-page stroke storage: { [pageNumber]: [ StrokeObject, ... ] }
+      // Per-page stroke storage: { [pageNum]: Array<Stroke> }
+      // Stroke: { tool, color, size, points: Array<{x, y}> } (x, y normalized 0..1)
       pageStrokes: {},
+      // Per-page redo stack: { [pageNum]: Array<Stroke> }
       pageRedoStacks: {},
 
-      // Current active stroke while drawing
       isDrawing: false,
       currentStroke: null,
+      strokeStartTime: 0,
 
-      // Toolbar & Fullscreen visibility state
-      toolbarHidden: false,
-      autoHiddenByDrawing: false,
-      isFullscreen: false
+      // UI visibility state
+      toolbarHidden: false
     };
 
-    /**
-     * DOM Element References
-     */
+    // Multi-touch Gesture State (2-finger Pinch-Zoom/Pan & 3-finger Swipe Page Change)
+    // Note: We translate `#canvas-stage` directly via `translate3d` + `scale` during 2-finger pan/zoom
+    // so panning never fights native scroll clamping or jumps/skips when zooming.
+    const gesture = {
+      activePointers: new Map(), // pointerId -> { x, y }
+      activeStrokePointerId: null,
+      mode: 'none',              // 'none' | 'pinch-pan' | 'three-finger'
+      initialPinchDist: 0,
+      initialScale: 1.0,
+      initialMidpoint: null,
+      panX: 0,
+      panY: 0,
+      liveZoomRatio: 1.0,
+      threeFingerStartX: 0,
+      threeFingerTriggered: false
+    };
+
+    // DOM References
     const dom = {
       mainToolbar: document.getElementById('main-toolbar'),
       floatingHud: document.getElementById('floating-hud'),
       btnHideToolbar: document.getElementById('btn-hide-toolbar'),
-      btnShowToolbarHud: document.getElementById('btn-show-toolbar-hud'),
+      btnShowToolbar: document.getElementById('btn-show-toolbar'),
       btnFullscreen: document.getElementById('btn-fullscreen'),
-      iconFullscreenEnter: document.getElementById('icon-fullscreen-enter'),
-      iconFullscreenExit: document.getElementById('icon-fullscreen-exit'),
+      iconFsEnter: document.getElementById('icon-fs-enter'),
+      iconFsExit: document.getElementById('icon-fs-exit'),
+      hudDivider: document.getElementById('hud-divider'),
+      btnHudExitFs: document.getElementById('btn-hud-exit-fs'),
 
-      fileInput: document.getElementById('file-input'),
-      btnOpenFile: document.getElementById('btn-open-file'),
-      btnEmptyOpen: document.getElementById('btn-empty-open'),
-      btnOpenUrl: document.getElementById('btn-open-url'),
+      fileInput: document.getElementById('pdf-file-input'),
+      btnOpenUrlModal: document.getElementById('btn-open-url-modal'),
       btnEmptyUrl: document.getElementById('btn-empty-url'),
-      btnSamplePdf: document.getElementById('btn-sample-pdf'),
-      btnEmptySample: document.getElementById('btn-empty-sample'),
-
       urlModal: document.getElementById('url-modal'),
-      urlInput: document.getElementById('url-input'),
+      urlLoadForm: document.getElementById('url-load-form'),
+      pdfUrlInput: document.getElementById('pdf-url-input'),
       btnFillSampleUrl: document.getElementById('btn-fill-sample-url'),
       btnCancelUrl: document.getElementById('btn-cancel-url'),
-      btnConfirmUrl: document.getElementById('btn-confirm-url'),
+
+      btnSamplePdf: document.getElementById('btn-sample-pdf'),
+      btnEmptySample: document.getElementById('btn-empty-sample'),
+      emptyState: document.getElementById('empty-state'),
+      workspace: document.getElementById('workspace-container'),
+      dropOverlay: document.getElementById('drop-overlay'),
+      canvasStage: document.getElementById('canvas-stage'),
+      pdfCanvas: document.getElementById('pdf-canvas'),
+      drawCanvas: document.getElementById('draw-canvas'),
 
       navControls: document.getElementById('nav-controls'),
+      drawingControls: document.getElementById('drawing-controls'),
+      exportControls: document.getElementById('export-controls'),
+
       btnPrevPage: document.getElementById('btn-prev-page'),
       btnNextPage: document.getElementById('btn-next-page'),
       pageIndicator: document.getElementById('page-indicator'),
@@ -173,253 +497,137 @@
       btnFitWidth: document.getElementById('btn-fit-width'),
       zoomIndicator: document.getElementById('zoom-indicator'),
 
-      drawingControls: document.getElementById('drawing-controls'),
-      toolButtons: document.querySelectorAll('.tool-btn'),
+      toolBtns: document.querySelectorAll('.tool-btn'),
       colorSwatches: document.querySelectorAll('.color-swatch'),
-      customColorInput: document.getElementById('custom-color-input'),
-      brushSizeSlider: document.getElementById('brush-size-slider'),
-      brushSizeLabel: document.getElementById('brush-size-label'),
+      customColorPicker: document.getElementById('custom-color-picker'),
+      penSizeSlider: document.getElementById('pen-size-slider'),
+      penSizeLabel: document.getElementById('pen-size-label'),
       sizePreviewDot: document.getElementById('size-preview-dot'),
+
       btnUndo: document.getElementById('btn-undo'),
       btnRedo: document.getElementById('btn-redo'),
       btnClearPage: document.getElementById('btn-clear-page'),
 
-      exportControls: document.getElementById('export-controls'),
       btnExportPng: document.getElementById('btn-export-png'),
       btnExportPdf: document.getElementById('btn-export-pdf'),
 
-      workspace: document.getElementById('workspace-container'),
-      dropOverlay: document.getElementById('drop-overlay'),
-      emptyState: document.getElementById('empty-state'),
-      canvasStage: document.getElementById('canvas-stage'),
-      pageShadowWrapper: document.getElementById('page-shadow-wrapper'),
-      pdfCanvas: document.getElementById('pdf-canvas'),
-      drawCanvas: document.getElementById('draw-canvas'),
-      toastContainer: document.getElementById('toast-container'),
-
       confirmModal: document.getElementById('confirm-modal'),
       btnCancelClear: document.getElementById('btn-cancel-clear'),
-      btnConfirmClear: document.getElementById('btn-confirm-clear')
+      btnConfirmClear: document.getElementById('btn-confirm-clear'),
+      toastContainer: document.getElementById('toast-container')
     };
 
     const pdfCtx = dom.pdfCanvas.getContext('2d');
     const drawCtx = dom.drawCanvas.getContext('2d');
 
-    // IndexedDB configuration for persisting last opened PDF + drawings
-    const STORAGE_DB_NAME = 'PdfAnnotatorStudioDB';
-    const STORAGE_STORE_NAME = 'sessionStore';
-    const SESSION_RECORD_KEY = 'lastSession';
-
-    function openSessionDb() {
-      return new Promise((resolve, reject) => {
-        if (!('indexedDB' in window)) {
-          reject(new Error('IndexedDB unsupported'));
-          return;
-        }
-        const req = indexedDB.open(STORAGE_DB_NAME, 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(STORAGE_STORE_NAME)) {
-            db.createObjectStore(STORAGE_STORE_NAME);
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-
-    async function saveSessionToStorage() {
-      if (!state.pdfDoc) return;
-      try {
-        const db = await openSessionDb();
-        const payload = {
-          fileName: state.fileName,
-          sourceUrl: state.sourceUrl || null,
-          rawPdfBytes: state.rawPdfBytes ? state.rawPdfBytes.slice(0) : null,
-          currentPage: state.currentPage,
-          scale: state.scale,
-          pageStrokes: state.pageStrokes,
-          pageRedoStacks: state.pageRedoStacks,
-          updatedAt: Date.now()
-        };
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction(STORAGE_STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORAGE_STORE_NAME);
-          const putReq = store.put(payload, SESSION_RECORD_KEY);
-          putReq.onsuccess = () => resolve();
-          putReq.onerror = () => reject(putReq.error);
-        });
-      } catch (err) {
-        console.warn('Could not save session to IndexedDB:', err);
-      }
-    }
-
-    async function loadSavedSession() {
-      try {
-        const db = await openSessionDb();
-        const record = await new Promise((resolve, reject) => {
-          const tx = db.transaction(STORAGE_STORE_NAME, 'readonly');
-          const store = tx.objectStore(STORAGE_STORE_NAME);
-          const getReq = store.get(SESSION_RECORD_KEY);
-          getReq.onsuccess = () => resolve(getReq.result || null);
-          getReq.onerror = () => reject(getReq.error);
-        });
-        if (!record) return false;
-
-        if (record.rawPdfBytes) {
-          const pdfjs = await ensurePdfJsLoaded();
-          const bufferForPdfJs = record.rawPdfBytes.slice(0);
-          state.rawPdfBytes = record.rawPdfBytes.slice(0);
-          state.fileName = record.fileName || 'annotated.pdf';
-          state.sourceUrl = record.sourceUrl || null;
-          state.pdfDoc = await pdfjs.getDocument({ data: bufferForPdfJs }).promise;
-        } else if (record.sourceUrl) {
-          const pdfjs = await ensurePdfJsLoaded();
-          state.rawPdfBytes = null;
-          state.fileName = record.fileName || 'remote-annotated.pdf';
-          state.sourceUrl = record.sourceUrl;
-          state.pdfDoc = await pdfjs.getDocument({ url: record.sourceUrl }).promise;
-        } else {
-          return false;
-        }
-
-        state.totalPages = state.pdfDoc.numPages;
-        state.currentPage = Math.min(Math.max(1, record.currentPage || 1), state.totalPages);
-        state.pageStrokes = record.pageStrokes || {};
-        state.pageRedoStacks = record.pageRedoStacks || {};
-
-        dom.emptyState.classList.add('hidden');
-        dom.canvasStage.classList.remove('hidden');
-        dom.navControls.classList.remove('opacity-50', 'pointer-events-none');
-        dom.drawingControls.classList.remove('opacity-50', 'pointer-events-none');
-        dom.exportControls.classList.remove('opacity-50', 'pointer-events-none');
-
-        if (typeof record.scale === 'number' && record.scale > 0) {
-          state.scale = record.scale;
-          await renderCurrentPage();
-        } else {
-          await fitPageToWidth();
-        }
-
-        showToast(`Restored "${state.fileName}" with your drawings`, 'info');
-        return true;
-      } catch (err) {
-        console.warn('Could not restore saved session:', err);
-        return false;
-      }
-    }
-
     /**
-     * Display a non-blocking toast notification
+     * Show non-blocking notification toast
      */
     function showToast(message, type = 'info') {
-      const colors = {
-        info: 'bg-zinc-800/95 border-zinc-700 text-zinc-100',
-        success: 'bg-emerald-950/95 border-emerald-700 text-emerald-200',
-        error: 'bg-rose-950/95 border-rose-700 text-rose-200'
-      };
       const toast = document.createElement('div');
-      toast.className = `px-3.5 py-2 rounded-lg border shadow-xl text-xs font-medium transition-all duration-200 ${colors[type] || colors.info}`;
+      const colors = {
+        info: 'bg-zinc-800 border-zinc-700 text-zinc-100',
+        success: 'bg-emerald-950/90 border-emerald-700 text-emerald-200',
+        error: 'bg-rose-950/90 border-rose-700 text-rose-200'
+      };
+      toast.className = `px-4 py-2.5 rounded-xl border text-xs font-medium shadow-xl transition-all duration-300 transform translate-y-2 opacity-0 ${colors[type] || colors.info}`;
       toast.textContent = message;
       dom.toastContainer.appendChild(toast);
 
+      requestAnimationFrame(() => {
+        toast.classList.remove('translate-y-2', 'opacity-0');
+      });
+
       setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateY(-6px)';
-        setTimeout(() => toast.remove(), 200);
-      }, 2800);
+        toast.classList.add('opacity-0', 'translate-y-2');
+        setTimeout(() => toast.remove(), 300);
+      }, 3000);
     }
 
     /**
-     * Update toolbar & floating HUD visibility without shifting the document stage.
-     * The toolbar is fixed on top with semi-transparency so showing/hiding it never moves the PDF.
+     * Generate a clean 3-page sample PDF on the fly using pdf-lib
      */
-    function syncToolbarAndHud() {
-      const shouldHideToolbar = state.toolbarHidden || state.autoHiddenByDrawing;
-      if (shouldHideToolbar) {
-        dom.mainToolbar.classList.add('-translate-y-full', 'opacity-0', 'pointer-events-none');
-      } else {
-        dom.mainToolbar.classList.remove('-translate-y-full', 'opacity-0', 'pointer-events-none');
-      }
-
-      const showHud = shouldHideToolbar || state.isFullscreen;
-      if (showHud) {
-        dom.floatingHud.classList.remove('hidden');
-        dom.floatingHud.classList.add('flex');
-      } else {
-        dom.floatingHud.classList.add('hidden');
-        dom.floatingHud.classList.remove('flex');
-      }
-
-      if (state.isFullscreen) {
-        dom.iconFullscreenEnter.classList.add('hidden');
-        dom.iconFullscreenExit.classList.remove('hidden');
-        dom.btnFullscreen.setAttribute('title', 'Exit Fullscreen (F)');
-        dom.btnFullscreen.setAttribute('aria-label', 'Exit Fullscreen');
-      } else {
-        dom.iconFullscreenEnter.classList.remove('hidden');
-        dom.iconFullscreenExit.classList.add('hidden');
-        dom.btnFullscreen.setAttribute('title', 'Enter Fullscreen (F)');
-        dom.btnFullscreen.setAttribute('aria-label', 'Enter Fullscreen');
-      }
-    }
-
-    function setToolbarHidden(hidden, fromDrawing = false) {
-      if (fromDrawing) {
-        if (!state.toolbarHidden) {
-          state.autoHiddenByDrawing = hidden;
-        }
-      } else {
-        state.toolbarHidden = hidden;
-        if (!hidden) {
-          state.autoHiddenByDrawing = false;
-        }
-      }
-      syncToolbarAndHud();
-    }
-
-    async function toggleFullscreen() {
+    async function loadSamplePdf() {
       try {
-        if (!document.fullscreenElement) {
-          await document.documentElement.requestFullscreen();
-        } else {
-          await document.exitFullscreen();
+        showToast('Generating sample PDF...', 'info');
+        const { PDFDocument, StandardFonts, rgb } = PDFLib;
+        const doc = await PDFDocument.create();
+        const fontBold = await doc.embedFont(StandardFonts.HelveticaBold);
+        const fontRegular = await doc.embedFont(StandardFonts.Helvetica);
+
+        const pagesData = [
+          {
+            title: 'Project Blueprint & Annotation Sheet',
+            subtitle: 'Page 1 of 3 — Use the Pen, Highlighter, or Eraser above to sketch directly on this page.',
+            boxes: [
+              { label: '1. Architecture Notes', y: 540, h: 140 },
+              { label: '2. UI Wireframe & Flow Sketch Area', y: 340, h: 170 },
+              { label: '3. Sign-Off & Review Comments', y: 140, h: 170 }
+            ]
+          },
+          {
+            title: 'Quarterly Design Review Checklist',
+            subtitle: 'Page 2 of 3 — Try switching colors, adjusting brush size, or using the yellow highlighter.',
+            boxes: [
+              { label: '[  ] Responsive Layout Verified across Mobile & Desktop', y: 580, h: 90 },
+              { label: '[  ] Touch & Stylus Pointer Events Tested', y: 460, h: 90 },
+              { label: '[  ] Multi-Page PDF Export Verified', y: 340, h: 90 }
+            ]
+          },
+          {
+            title: 'Freehand Sketch & Diagram Canvas',
+            subtitle: 'Page 3 of 3 — All drawings on every page are preserved when navigating or exporting.',
+            boxes: [
+              { label: 'Open Canvas Grid', y: 140, h: 540 }
+            ]
+          }
+        ];
+
+        for (const p of pagesData) {
+          const page = doc.addPage([612, 792]); // US Letter
+          page.drawRectangle({
+            x: 40,
+            y: 715,
+            width: 532,
+            height: 45,
+            color: rgb(0.95, 0.96, 0.98)
+          });
+          page.drawText(p.title, { x: 52, y: 733, size: 16, font: fontBold, color: rgb(0.1, 0.15, 0.25) });
+          page.drawText(p.subtitle, { x: 52, y: 695, size: 10, font: fontRegular, color: rgb(0.4, 0.45, 0.5) });
+
+          for (const box of p.boxes) {
+            page.drawRectangle({
+              x: 40,
+              y: box.y,
+              width: 532,
+              height: box.h,
+              borderColor: rgb(0.8, 0.83, 0.88),
+              borderWidth: 1.2,
+              color: rgb(0.99, 0.99, 1)
+            });
+            page.drawText(box.label, { x: 52, y: box.y + box.h - 22, size: 11, font: fontBold, color: rgb(0.25, 0.3, 0.38) });
+          }
         }
+
+        const pdfBytes = await doc.save();
+        await loadPdfFromBytes(pdfBytes.buffer, 'sample-workbook.pdf');
       } catch (err) {
-        state.isFullscreen = !state.isFullscreen;
-        syncToolbarAndHud();
-        showToast(state.isFullscreen ? 'Expanded view enabled' : 'Expanded view exited', 'info');
+        console.error(err);
+        showToast('Failed to generate sample PDF.', 'error');
       }
     }
-
-    document.addEventListener('fullscreenchange', () => {
-      state.isFullscreen = Boolean(document.fullscreenElement);
-      syncToolbarAndHud();
-    });
-
-    dom.btnHideToolbar.addEventListener('click', () => {
-      setToolbarHidden(true, false);
-    });
-
-    dom.btnShowToolbarHud.addEventListener('click', () => {
-      setToolbarHidden(false, false);
-    });
-
-    dom.btnFullscreen.addEventListener('click', toggleFullscreen);
 
     /**
      * Load PDF from ArrayBuffer
      */
-    async function loadPdfFromBytes(arrayBuffer, name = 'document.pdf', sourceUrl = null) {
+    async function loadPdfFromBytes(arrayBuffer, name = 'document.pdf') {
       try {
-        const pdfjs = await ensurePdfJsLoaded();
         // Clone buffer so PDF.js worker transfer doesn't detach the buffer we keep for pdf-lib
         const bufferForPdfJs = arrayBuffer.slice(0);
         state.rawPdfBytes = arrayBuffer.slice(0);
-        state.sourceUrl = sourceUrl;
         state.fileName = name.replace(/\.pdf$/i, '') + '-annotated.pdf';
 
-        const loadingTask = pdfjs.getDocument({ data: bufferForPdfJs });
+        const loadingTask = pdfjsLib.getDocument({ data: bufferForPdfJs });
         state.pdfDoc = await loadingTask.promise;
         state.totalPages = state.pdfDoc.numPages;
         state.currentPage = 1;
@@ -434,7 +642,6 @@
         dom.exportControls.classList.remove('opacity-50', 'pointer-events-none');
 
         await fitPageToWidth();
-        await saveSessionToStorage();
         showToast(`Loaded "${name}" (${state.totalPages} page${state.totalPages > 1 ? 's' : ''})`, 'success');
       } catch (err) {
         console.error('Error loading PDF:', err);
@@ -447,148 +654,84 @@
      */
     async function fitPageToWidth() {
       if (!state.pdfDoc) return;
-      try {
-        const page = await state.pdfDoc.getPage(state.currentPage);
-        const unscaledViewport = page.getViewport({ scale: 1.0 });
-        const availableWidth = Math.max(260, dom.workspace.clientWidth - 36);
-        const computedScale = Math.min(2.5, Math.max(0.4, availableWidth / unscaledViewport.width));
-        state.scale = Math.round(computedScale * 100) / 100;
-        await renderCurrentPage();
-      } catch (err) {
-        console.error('Error fitting page width:', err);
-      }
+      const page = await state.pdfDoc.getPage(state.currentPage);
+      const unscaledViewport = page.getViewport({ scale: 1.0 });
+      const padding = window.innerWidth < 640 ? 32 : 80;
+      const availableWidth = Math.max(280, dom.workspace.clientWidth - padding);
+      const targetScale = Math.min(2.2, Math.max(0.4, availableWidth / unscaledViewport.width));
+      state.scale = Math.round(targetScale * 100) / 100;
+      await renderCurrentPage();
     }
 
     /**
-     * Render current PDF page onto pdfCanvas and align drawCanvas overlay
+     * Render active PDF page and synchronize overlay drawing canvas dimensions
      */
     async function renderCurrentPage() {
       if (!state.pdfDoc) return;
 
-      // Cancel any in-flight render task to avoid overlapping canvas draws
+      // Cancel in-flight render if user clicks rapidly
       if (state.renderTask) {
         try {
           state.renderTask.cancel();
-        } catch (_) {
-          // Ignore cancellation errors
-        }
+        } catch (_) {}
       }
+
+      const page = await state.pdfDoc.getPage(state.currentPage);
+      const dpr = window.devicePixelRatio || 1;
+      const viewport = page.getViewport({ scale: state.scale });
+
+      // Logical CSS display dimensions
+      const cssWidth = Math.floor(viewport.width);
+      const cssHeight = Math.floor(viewport.height);
+
+      // Backing store dimensions (HiDPI crisp rendering)
+      dom.pdfCanvas.width = Math.floor(cssWidth * dpr);
+      dom.pdfCanvas.height = Math.floor(cssHeight * dpr);
+      dom.pdfCanvas.style.width = `${cssWidth}px`;
+      dom.pdfCanvas.style.height = `${cssHeight}px`;
+
+      dom.drawCanvas.width = Math.floor(cssWidth * dpr);
+      dom.drawCanvas.height = Math.floor(cssHeight * dpr);
+      dom.drawCanvas.style.width = `${cssWidth}px`;
+      dom.drawCanvas.style.height = `${cssHeight}px`;
+
+      dom.canvasStage.style.width = `${cssWidth}px`;
+      dom.canvasStage.style.height = `${cssHeight}px`;
+
+      // Render PDF layer
+      pdfCtx.save();
+      pdfCtx.scale(dpr, dpr);
+      const renderContext = {
+        canvasContext: pdfCtx,
+        viewport: viewport
+      };
+      state.renderTask = page.render(renderContext);
 
       try {
-        const page = await state.pdfDoc.getPage(state.currentPage);
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const viewport = page.getViewport({ scale: state.scale });
-
-        const cssWidth = Math.floor(viewport.width);
-        const cssHeight = Math.floor(viewport.height);
-
-        // Set visual CSS dimensions
-        dom.pageShadowWrapper.style.width = `${cssWidth}px`;
-        dom.pageShadowWrapper.style.height = `${cssHeight}px`;
-        dom.pdfCanvas.style.width = `${cssWidth}px`;
-        dom.pdfCanvas.style.height = `${cssHeight}px`;
-        dom.drawCanvas.style.width = `${cssWidth}px`;
-        dom.drawCanvas.style.height = `${cssHeight}px`;
-
-        // Set backing pixel dimensions scaled by DPR for crisp rendering
-        dom.pdfCanvas.width = Math.floor(cssWidth * dpr);
-        dom.pdfCanvas.height = Math.floor(cssHeight * dpr);
-        dom.drawCanvas.width = Math.floor(cssWidth * dpr);
-        dom.drawCanvas.height = Math.floor(cssHeight * dpr);
-
-        const renderContext = {
-          canvasContext: pdfCtx,
-          viewport: page.getViewport({ scale: state.scale * dpr })
-        };
-
-        state.renderTask = page.render(renderContext);
         await state.renderTask.promise;
-        state.renderTask = null;
-
-        redrawAnnotations();
-        updateNavUI();
       } catch (err) {
-        if (err?.name !== 'RenderingCancelledException') {
-          console.error('Page render error:', err);
-          showToast('Error rendering PDF page.', 'error');
+        if (err && err.name !== 'RenderingCancelledException') {
+          console.error(err);
         }
+      } finally {
+        pdfCtx.restore();
       }
+
+      // Update UI navigation indicators
+      updateNavUI();
+
+      // Re-render vector strokes onto the synchronized drawing canvas
+      redrawAnnotations();
     }
 
     /**
-     * Redraw all stored vector strokes + active stroke on drawCanvas
-     */
-    function redrawAnnotations() {
-      const width = dom.drawCanvas.width;
-      const height = dom.drawCanvas.height;
-      drawCtx.clearRect(0, 0, width, height);
-
-      const strokes = state.pageStrokes[state.currentPage] || [];
-      const allStrokes = state.currentStroke ? [...strokes, state.currentStroke] : strokes;
-
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const scaleFactor = state.scale * dpr;
-
-      for (const stroke of allStrokes) {
-        if (!stroke.points || stroke.points.length === 0) continue;
-
-        drawCtx.save();
-        drawCtx.lineCap = 'round';
-        drawCtx.lineJoin = 'round';
-
-        if (stroke.tool === 'eraser') {
-          drawCtx.globalCompositeOperation = 'destination-out';
-          drawCtx.strokeStyle = 'rgba(0,0,0,1)';
-          drawCtx.lineWidth = Math.max(4, stroke.size * scaleFactor * 1.6);
-          drawCtx.globalAlpha = 1;
-        } else if (stroke.tool === 'highlighter') {
-          drawCtx.globalCompositeOperation = 'source-over';
-          drawCtx.strokeStyle = stroke.color;
-          drawCtx.lineWidth = Math.max(6, stroke.size * scaleFactor * 3.2);
-          drawCtx.globalAlpha = 0.35;
-        } else {
-          drawCtx.globalCompositeOperation = 'source-over';
-          drawCtx.strokeStyle = stroke.color;
-          drawCtx.lineWidth = Math.max(1, stroke.size * scaleFactor);
-          drawCtx.globalAlpha = 1;
-        }
-
-        drawCtx.beginPath();
-        const firstPt = stroke.points[0];
-        drawCtx.moveTo(firstPt.x * width, firstPt.y * height);
-
-        if (stroke.points.length === 1) {
-          drawCtx.lineTo(firstPt.x * width + 0.01, firstPt.y * height + 0.01);
-        } else {
-          for (let i = 1; i < stroke.points.length; i++) {
-            const pt = stroke.points[i];
-            drawCtx.lineTo(pt.x * width, pt.y * height);
-          }
-        }
-
-        drawCtx.stroke();
-        drawCtx.restore();
-      }
-    }
-
-    /**
-     * Update pagination, zoom, and undo/redo button states
+     * Update Page & Zoom Toolbar UI
      */
     function updateNavUI() {
-      if (!state.pdfDoc) {
-        dom.pageIndicator.textContent = '0 / 0';
-        dom.zoomIndicator.textContent = '100%';
-        dom.btnPrevPage.disabled = true;
-        dom.btnNextPage.disabled = true;
-        dom.btnUndo.disabled = true;
-        dom.btnRedo.disabled = true;
-        return;
-      }
-
       dom.pageIndicator.textContent = `${state.currentPage} / ${state.totalPages}`;
-      dom.zoomIndicator.textContent = `${Math.round(state.scale * 100)}%`;
       dom.btnPrevPage.disabled = state.currentPage <= 1;
       dom.btnNextPage.disabled = state.currentPage >= state.totalPages;
+      dom.zoomIndicator.textContent = `${Math.round(state.scale * 100)}%`;
 
       const strokes = state.pageStrokes[state.currentPage] || [];
       const redoStack = state.pageRedoStacks[state.currentPage] || [];
@@ -597,134 +740,31 @@
     }
 
     /**
-     * Update brush size label & visual dot preview
+     * Load PDF from Remote URL (with fetch + PDF.js URL fallback & clear CORS guidance)
      */
-    function updateSizePreview() {
-      dom.brushSizeLabel.textContent = `${state.size}px`;
-      const dotDiameter = Math.max(4, Math.min(22, state.size));
-      dom.sizePreviewDot.style.width = `${dotDiameter}px`;
-      dom.sizePreviewDot.style.height = `${dotDiameter}px`;
-      dom.sizePreviewDot.style.backgroundColor = state.tool === 'eraser' ? '#a1a1aa' : state.color;
-    }
-
-    // Tool Selection Listeners
-    dom.toolButtons.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.tool = btn.dataset.tool;
-        dom.toolButtons.forEach((b) => {
-          b.classList.remove('active', 'bg-indigo-600/80', 'text-white');
-          b.classList.add('text-zinc-300', 'hover:bg-white/10');
-        });
-        btn.classList.add('active', 'bg-indigo-600/80', 'text-white');
-        btn.classList.remove('text-zinc-300', 'hover:bg-white/10');
-
-        if (state.tool === 'eraser') {
-          dom.drawCanvas.style.cursor = 'cell';
-        } else {
-          dom.drawCanvas.style.cursor = 'crosshair';
-        }
-        updateSizePreview();
-      });
-    });
-
-    // Color Swatch Listeners
-    dom.colorSwatches.forEach((swatch) => {
-      swatch.addEventListener('click', () => {
-        state.color = swatch.dataset.color;
-        dom.customColorInput.value = state.color;
-
-        dom.colorSwatches.forEach((s) => s.classList.remove('active', 'ring-2', 'ring-white'));
-        swatch.classList.add('active', 'ring-2', 'ring-white');
-
-        if (state.tool === 'eraser') {
-          state.tool = 'pen';
-          dom.toolButtons.forEach((b) => {
-            const isPen = b.dataset.tool === 'pen';
-            b.classList.toggle('active', isPen);
-            b.classList.toggle('bg-indigo-600/80', isPen);
-            b.classList.toggle('text-white', isPen);
-            b.classList.toggle('text-zinc-300', !isPen);
-          });
-          dom.drawCanvas.style.cursor = 'crosshair';
-        }
-        updateSizePreview();
-      });
-    });
-
-    // Custom Color Picker Listener
-    dom.customColorInput.addEventListener('input', (e) => {
-      state.color = e.target.value;
-      dom.colorSwatches.forEach((s) => s.classList.remove('active', 'ring-2', 'ring-white'));
-      updateSizePreview();
-    });
-
-    // Brush Size Slider Listener
-    dom.brushSizeSlider.addEventListener('input', (e) => {
-      state.size = parseInt(e.target.value, 10) || 4;
-      updateSizePreview();
-    });
-
-    // URL Modal Handlers (Load PDF from URL)
-    const SAMPLE_REMOTE_PDF_URL = 'https://mozilla.github.io/pdf.js/web/compressed.tracemonkey-pldi-09.pdf';
-
-    function openUrlModal() {
-      dom.urlModal.classList.remove('hidden');
-      setTimeout(() => dom.urlInput.focus(), 50);
-    }
-
-    function closeUrlModal() {
-      dom.urlModal.classList.add('hidden');
-    }
-
-    dom.btnOpenUrl.addEventListener('click', openUrlModal);
-    dom.btnEmptyUrl.addEventListener('click', openUrlModal);
-    dom.btnCancelUrl.addEventListener('click', closeUrlModal);
-
-    dom.btnFillSampleUrl.addEventListener('click', () => {
-      dom.urlInput.value = SAMPLE_REMOTE_PDF_URL;
-      dom.urlInput.focus();
-    });
-
     async function loadPdfFromUrl(rawUrl) {
-      const trimmedUrl = (rawUrl || '').trim();
-      if (!trimmedUrl) {
-        showToast('Please enter a PDF URL.', 'error');
-        return;
-      }
-
-      let parsedUrl;
-      try {
-        parsedUrl = new URL(trimmedUrl);
-        if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-          throw new Error('Unsupported protocol');
-        }
-      } catch (_) {
-        showToast('Please enter a valid http:// or https:// URL.', 'error');
-        return;
-      }
-
-      closeUrlModal();
-      showToast('Loading PDF from URL...', 'info');
-
-      const derivedName = decodeURIComponent(parsedUrl.pathname.split('/').pop() || 'remote-document.pdf') || 'remote-document.pdf';
+      const trimmedUrl = rawUrl.trim();
+      if (!trimmedUrl) return;
 
       try {
+        showToast('Fetching PDF from URL...', 'info');
+        const urlObj = new URL(trimmedUrl);
+        const derivedName = decodeURIComponent(urlObj.pathname.split('/').pop() || 'remote-document.pdf');
+
         // Attempt direct fetch first so we preserve rawPdfBytes for multi-page pdf-lib export
         const response = await fetch(trimmedUrl, { mode: 'cors' });
         if (!response.ok) {
           throw new Error(`HTTP ${response.status} ${response.statusText}`);
         }
         const arrayBuffer = await response.arrayBuffer();
-        await loadPdfFromBytes(arrayBuffer, derivedName, trimmedUrl);
+        await loadPdfFromBytes(arrayBuffer, derivedName);
       } catch (fetchErr) {
         console.warn('Direct fetch failed, attempting PDF.js URL loader fallback:', fetchErr);
         try {
-          const pdfjs = await ensurePdfJsLoaded();
-          const loadingTask = pdfjs.getDocument({ url: trimmedUrl });
+          const loadingTask = pdfjsLib.getDocument({ url: trimmedUrl });
           state.pdfDoc = await loadingTask.promise;
           state.rawPdfBytes = null; // CORS blocked raw bytes, PNG export still works
-          state.sourceUrl = trimmedUrl;
-          state.fileName = derivedName.replace(/\.pdf$/i, '') + '-annotated.pdf';
+          state.fileName = 'remote-annotated.pdf';
           state.totalPages = state.pdfDoc.numPages;
           state.currentPage = 1;
           state.pageStrokes = {};
@@ -737,112 +777,136 @@
           dom.exportControls.classList.remove('opacity-50', 'pointer-events-none');
 
           await fitPageToWidth();
-          await saveSessionToStorage();
           showToast(`Loaded remote PDF (${state.totalPages} pages)`, 'success');
         } catch (pdfErr) {
-          console.error('URL PDF load failed:', pdfErr);
-          showToast('Unable to load PDF from URL (check link or CORS policy).', 'error');
+          console.error('Failed to load PDF from URL:', pdfErr);
+          showToast('Blocked by CORS or invalid PDF URL. Try downloading the file and loading locally.', 'error');
         }
       }
     }
 
-    dom.btnConfirmUrl.addEventListener('click', () => {
-      loadPdfFromUrl(dom.urlInput.value);
-    });
+    /**
+     * Toolbar Visibility & Fullscreen State Synchronization
+     */
+    function setToolbarHidden(hidden) {
+      state.toolbarHidden = hidden;
+      dom.mainToolbar.classList.toggle('hidden', hidden);
+      syncFloatingHud();
+    }
 
-    dom.urlInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        loadPdfFromUrl(dom.urlInput.value);
-      } else if (e.key === 'Escape') {
-        closeUrlModal();
+    function syncFloatingHud() {
+      const isFs = Boolean(document.fullscreenElement);
+
+      // Update toolbar fullscreen button icon
+      dom.iconFsEnter.classList.toggle('hidden', isFs);
+      dom.iconFsExit.classList.toggle('hidden', !isFs);
+
+      // Show floating HUD whenever toolbar is hidden OR browser is in fullscreen
+      const showHud = state.toolbarHidden || isFs;
+      dom.floatingHud.classList.toggle('hidden', !showHud);
+      dom.btnShowToolbar.classList.toggle('hidden', !state.toolbarHidden);
+      dom.btnHudExitFs.classList.toggle('hidden', !isFs);
+      dom.hudDivider.classList.toggle('hidden', !(state.toolbarHidden && isFs));
+    }
+
+    async function toggleFullscreen() {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (err) {
+        console.warn('Fullscreen request blocked:', err);
+        showToast('Fullscreen mode is restricted by your browser/iframe.', 'error');
       }
-    });
+    }
 
     /**
-     * Convert pointer/client coordinates into normalized (0..1) coordinates on drawCanvas
+     * Render a single stroke onto any 2D canvas context of given pixel width & height
+     */
+    function renderStrokeToContext(ctx, stroke, width, height, scaleFactor = 1) {
+      if (!stroke.points || stroke.points.length === 0) return;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      if (stroke.tool === 'eraser') {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = 'rgba(0,0,0,1)';
+        ctx.globalAlpha = 1.0;
+      } else if (stroke.tool === 'highlighter') {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = stroke.color;
+        ctx.globalAlpha = 0.35;
+      } else {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = stroke.color;
+        ctx.globalAlpha = 1.0;
+      }
+
+      const effectiveWidth = (stroke.tool === 'highlighter' ? Math.max(stroke.size * 2.2, 14) : stroke.size) * scaleFactor;
+      ctx.lineWidth = effectiveWidth;
+
+      ctx.beginPath();
+      const p0 = stroke.points[0];
+      ctx.moveTo(p0.x * width, p0.y * height);
+
+      if (stroke.points.length === 1) {
+        // Single tap / dot
+        ctx.lineTo(p0.x * width + 0.1, p0.y * height + 0.1);
+      } else {
+        // Quadratic smoothing through midpoints for silky-smooth curves
+        for (let i = 1; i < stroke.points.length - 1; i++) {
+          const xc = ((stroke.points[i].x + stroke.points[i + 1].x) / 2) * width;
+          const yc = ((stroke.points[i].y + stroke.points[i + 1].y) / 2) * height;
+          ctx.quadraticCurveTo(stroke.points[i].x * width, stroke.points[i].y * height, xc, yc);
+        }
+        const last = stroke.points[stroke.points.length - 1];
+        ctx.lineTo(last.x * width, last.y * height);
+      }
+
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    /**
+     * Redraw all saved strokes for the current page onto the interactive drawing canvas
+     */
+    function redrawAnnotations() {
+      const w = dom.drawCanvas.width;
+      const h = dom.drawCanvas.height;
+      const dpr = window.devicePixelRatio || 1;
+      const scaleFactor = state.scale * dpr;
+
+      drawCtx.clearRect(0, 0, w, h);
+
+      const strokes = state.pageStrokes[state.currentPage] || [];
+      for (const stroke of strokes) {
+        renderStrokeToContext(drawCtx, stroke, w, h, scaleFactor);
+      }
+
+      if (state.currentStroke) {
+        renderStrokeToContext(drawCtx, state.currentStroke, w, h, scaleFactor);
+      }
+    }
+
+    /**
+     * Convert PointerEvent coordinates to normalized [0..1] page coordinates
      */
     function getNormalizedPoint(e) {
       const rect = dom.drawCanvas.getBoundingClientRect();
-      const x = (e.clientX - rect.left) / Math.max(1, rect.width);
-      const y = (e.clientY - rect.top) / Math.max(1, rect.height);
-      return {
-        x: Math.max(0, Math.min(1, x)),
-        y: Math.max(0, Math.min(1, y))
-      };
+      const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+      const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+      return { x, y };
     }
 
     /**
-     * Multi-touch gesture & pointer state:
-     * - 1 touch / mouse / pen: Freehand drawing (auto-hides toolbar while drawing)
-     * - 2 touches: Smooth 1:1 two-finger pan + pinch zoom
-     * - 3 touches: Horizontal swipe left/right to change PDF page
+     * Cancel any in-progress stroke (used when 2nd or 3rd finger touches down)
      */
-    const gesture = {
-      activePointers: new Map(), // pointerId -> { x, y }
-      mode: 'none',              // 'none' | 'pinch-pan' | 'three-finger-swipe'
-      activeStrokePointerId: null,
-
-      // 2-finger pinch-pan anchors
-      initialPinchDist: 0,
-      initialMidpoint: { x: 0, y: 0 },
-      liveZoomRatio: 1,
-      panX: 0,
-      panY: 0,
-
-      // 3-finger swipe anchors
-      threeFingerStartX: 0,
-      threeFingerStartY: 0,
-      threeFingerTriggered: false
-    };
-
-    // Prevent browser native touch scrolling/zooming inside workspace so gestures are deterministic
-    dom.workspace.addEventListener('touchstart', (e) => {
-      if (state.pdfDoc && e.touches.length >= 1) {
-        e.preventDefault();
-      }
-    }, { passive: false });
-
-    dom.workspace.addEventListener('touchmove', (e) => {
-      if (state.pdfDoc && e.touches.length >= 1) {
-        e.preventDefault();
-      }
-    }, { passive: false });
-
-    // Touch gesture math helpers
-    function getTouchPointsArray() {
-      return Array.from(gesture.activePointers.values());
-    }
-
-    function getDistance(a, b) {
-      return Math.hypot(a.x - b.x, a.y - b.y);
-    }
-
-    function getMidpoint(a, b) {
-      return {
-        x: (a.x + b.x) / 2,
-        y: (a.y + b.y) / 2
-      };
-    }
-
-    /**
-     * Apply or reset live GPU transform on #canvas-stage during 2-finger pan/zoom
-     */
-    function applyStageGestureTransform() {
-      dom.canvasStage.style.transformOrigin = `${gesture.initialMidpoint.x}px ${gesture.initialMidpoint.y}px`;
-      dom.canvasStage.style.transform = `translate3d(${gesture.panX}px, ${gesture.panY}px, 0) scale(${gesture.liveZoomRatio})`;
-    }
-
-    function resetStageGestureTransform() {
-      gesture.liveZoomRatio = 1;
-      gesture.panX = 0;
-      gesture.panY = 0;
-      dom.canvasStage.style.transform = '';
-      dom.canvasStage.style.transformOrigin = '';
-    }
-
-    function cancelActiveStrokeIfAny() {
-      if (state.isDrawing) {
+    function cancelActiveStroke() {
+      if (state.isDrawing || state.currentStroke) {
         state.isDrawing = false;
         state.currentStroke = null;
         gesture.activeStrokePointerId = null;
@@ -850,72 +914,91 @@
       }
     }
 
-    function beginMultiTouchGesture(touchCount) {
-      cancelActiveStrokeIfAny();
-      const pts = getTouchPointsArray();
+    // Prevent mobile Safari/Chrome native touch scrolling & rubber-banding from cancelling pointermove
+    dom.drawCanvas.addEventListener('touchstart', (e) => {
+      if (state.pdfDoc) e.preventDefault();
+    }, { passive: false });
 
-      if (touchCount === 2 && pts.length >= 2) {
-        gesture.mode = 'pinch-pan';
-        gesture.initialPinchDist = Math.max(10, getDistance(pts[0], pts[1]));
-        const mid = getMidpoint(pts[0], pts[1]);
-        const stageRect = dom.canvasStage.getBoundingClientRect();
-        gesture.initialMidpoint = {
-          x: mid.x - stageRect.left,
-          y: mid.y - stageRect.top
-        };
-        gesture.liveZoomRatio = 1;
-        gesture.panX = 0;
-        gesture.panY = 0;
-        applyStageGestureTransform();
-      } else if (touchCount >= 3 && pts.length >= 3) {
-        resetStageGestureTransform();
-        gesture.mode = 'three-finger-swipe';
-        const avgX = (pts[0].x + pts[1].x + pts[2].x) / 3;
-        const avgY = (pts[0].y + pts[1].y + pts[2].y) / 3;
-        gesture.threeFingerStartX = avgX;
-        gesture.threeFingerStartY = avgY;
-        gesture.threeFingerTriggered = false;
-      }
+    dom.drawCanvas.addEventListener('touchmove', (e) => {
+      if (state.pdfDoc) e.preventDefault();
+    }, { passive: false });
+
+    dom.workspace.addEventListener('touchmove', (e) => {
+      if (state.pdfDoc && e.touches.length >= 1) e.preventDefault();
+    }, { passive: false });
+
+    /**
+     * Apply or reset live GPU transform on #canvas-stage during 2-finger pan/zoom
+     */
+    function applyStageGestureTransform() {
+      dom.canvasStage.style.transformOrigin = 'center center';
+      dom.canvasStage.style.transform = `translate3d(${gesture.panX}px, ${gesture.panY}px, 0) scale(${gesture.liveZoomRatio})`;
     }
 
-    // Start drawing on drawCanvas (1st finger, mouse, or pen)
-    dom.drawCanvas.addEventListener('pointerdown', (e) => {
+    function resetStageGestureTransform() {
+      gesture.panX = 0;
+      gesture.panY = 0;
+      gesture.liveZoomRatio = 1.0;
+      dom.canvasStage.style.transform = '';
+      dom.canvasStage.style.transformOrigin = 'top left';
+    }
+
+    dom.workspace.addEventListener('pointerdown', (e) => {
       if (!state.pdfDoc) return;
 
+      // Track touch pointers for multi-touch gestures
       if (e.pointerType === 'touch') {
         gesture.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         const count = gesture.activePointers.size;
-        if (count >= 2) {
-          beginMultiTouchGesture(count);
+
+        if (count === 2) {
+          // 2nd finger touched down: abort any accidental 1-finger stroke so no stray dot remains
+          cancelActiveStroke();
+          gesture.mode = 'pinch-pan';
+          const [p1, p2] = getTouchPointsArray();
+          gesture.initialPinchDist = Math.max(10, getDistance(p1, p2));
+          gesture.initialScale = state.scale;
+          gesture.initialMidpoint = getMidpoint(p1, p2);
+          gesture.panX = 0;
+          gesture.panY = 0;
+          gesture.liveZoomRatio = 1.0;
+          applyStageGestureTransform();
+          return;
+        } else if (count === 3) {
+          // 3rd finger touched down: switch to 3-finger page swipe gesture
+          cancelActiveStroke();
+          resetStageGestureTransform();
+          gesture.mode = 'three-finger';
+          const pts = getTouchPointsArray();
+          gesture.threeFingerStartX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+          gesture.threeFingerTriggered = false;
+          return;
+        } else if (count > 3) {
+          cancelActiveStroke();
           return;
         }
       }
 
-      if (gesture.mode !== 'none') return;
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      // Single-pointer drawing (only if targeting drawCanvas and not in a multi-touch gesture)
+      if (e.target === dom.drawCanvas && gesture.mode === 'none') {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
 
-      e.preventDefault();
-      state.isDrawing = true;
-      gesture.activeStrokePointerId = e.pointerId;
-      state.currentStroke = {
-        tool: state.tool,
-        color: state.color,
-        size: state.size,
-        points: [getNormalizedPoint(e)]
-      };
+        // Auto-hide toolbar as soon as user begins drawing so canvas stays unobstructed
+        if (!state.toolbarHidden) {
+          setToolbarHidden(true);
+        }
 
-      // Auto-hide toolbar while actively drawing
-      setToolbarHidden(true, true);
-      redrawAnnotations();
-    });
-
-    // Track additional touch pointers on workspace for 2-finger pinch/pan & 3-finger page swipe
-    dom.workspace.addEventListener('pointerdown', (e) => {
-      if (!state.pdfDoc || e.pointerType !== 'touch') return;
-      gesture.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      const count = gesture.activePointers.size;
-      if (count >= 2) {
-        beginMultiTouchGesture(count);
+        state.isDrawing = true;
+        gesture.activeStrokePointerId = e.pointerId;
+        state.strokeStartTime = performance.now();
+        const pt = getNormalizedPoint(e);
+        state.currentStroke = {
+          tool: state.tool,
+          color: state.color,
+          size: state.size,
+          points: [pt]
+        };
+        redrawAnnotations();
       }
     });
 
@@ -924,38 +1007,43 @@
 
       if (e.pointerType === 'touch' && gesture.activePointers.has(e.pointerId)) {
         gesture.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        const pts = getTouchPointsArray();
 
-        if (gesture.mode === 'pinch-pan' && pts.length >= 2) {
-          e.preventDefault();
-          const currentDist = Math.max(10, getDistance(pts[0], pts[1]));
-          const currentMid = getMidpoint(pts[0], pts[1]);
-          const stageRect = dom.canvasStage.getBoundingClientRect();
-          const startScreenMidX = gesture.initialMidpoint.x + stageRect.left;
-          const startScreenMidY = gesture.initialMidpoint.y + stageRect.top;
+        // Handle 2-Finger Pinch-to-Zoom & Two-Finger Pan smoothly with 1:1 finger delta
+        if (gesture.mode === 'pinch-pan' && gesture.activePointers.size === 2) {
+          const [p1, p2] = getTouchPointsArray();
+          const currentDist = Math.max(10, getDistance(p1, p2));
+          const currentMid = getMidpoint(p1, p2);
 
-          gesture.liveZoomRatio = Math.min(2.5, Math.max(0.5, currentDist / gesture.initialPinchDist));
-          gesture.panX = currentMid.x - startScreenMidX;
-          gesture.panY = currentMid.y - startScreenMidY;
+          // 1:1 movement relative to initial midpoint (no cumulative scroll clamping skips)
+          if (gesture.initialMidpoint) {
+            gesture.panX = currentMid.x - gesture.initialMidpoint.x;
+            gesture.panY = currentMid.y - gesture.initialMidpoint.y;
+          }
+
+          // Smooth pinch scale relative to initial finger distance
+          const zoomRatio = currentDist / gesture.initialPinchDist;
+          const clampedTargetScale = Math.min(3.0, Math.max(0.4, gesture.initialScale * zoomRatio));
+          gesture.liveZoomRatio = clampedTargetScale / state.scale;
+
           applyStageGestureTransform();
+          dom.zoomIndicator.textContent = `${Math.round(clampedTargetScale * 100)}%`;
           return;
         }
 
-        if (gesture.mode === 'three-finger-swipe' && pts.length >= 3 && !gesture.threeFingerTriggered) {
-          e.preventDefault();
-          const avgX = (pts[0].x + pts[1].x + pts[2].x) / 3;
-          const avgY = (pts[0].y + pts[1].y + pts[2].y) / 3;
-          const deltaX = avgX - gesture.threeFingerStartX;
-          const deltaY = avgY - gesture.threeFingerStartY;
+        // Handle 3-Finger Horizontal Swipe Page Navigation
+        if (gesture.mode === 'three-finger' && gesture.activePointers.size === 3 && !gesture.threeFingerTriggered) {
+          const pts = getTouchPointsArray();
+          const currentCentroidX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+          const deltaX = currentCentroidX - gesture.threeFingerStartX;
+          const SWIPE_THRESHOLD = 65;
 
-          if (Math.abs(deltaX) > 75 && Math.abs(deltaX) > Math.abs(deltaY) * 1.35) {
+          if (Math.abs(deltaX) >= SWIPE_THRESHOLD) {
             gesture.threeFingerTriggered = true;
             if (deltaX < 0) {
               // Swiped Left -> Next Page
               if (state.currentPage < state.totalPages) {
                 state.currentPage++;
                 renderCurrentPage();
-                saveSessionToStorage();
                 showToast(`Page ${state.currentPage} / ${state.totalPages}`, 'info');
               } else {
                 showToast(`Last page (${state.currentPage} / ${state.totalPages})`, 'info');
@@ -965,7 +1053,6 @@
               if (state.currentPage > 1) {
                 state.currentPage--;
                 renderCurrentPage();
-                saveSessionToStorage();
                 showToast(`Page ${state.currentPage} / ${state.totalPages}`, 'info');
               } else {
                 showToast(`First page (1 / ${state.totalPages})`, 'info');
@@ -1004,7 +1091,6 @@
           // Translate finger pan into workspace scroll cleanly after transform resets
           dom.workspace.scrollLeft = Math.max(0, dom.workspace.scrollLeft - finalPanX);
           dom.workspace.scrollTop = Math.max(0, dom.workspace.scrollTop - finalPanY);
-          saveSessionToStorage();
 
           if (gesture.activePointers.size === 0) gesture.mode = 'none';
           return;
@@ -1030,12 +1116,101 @@
 
         redrawAnnotations();
         updateNavUI();
-        saveSessionToStorage();
       }
     }
 
     window.addEventListener('pointerup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
+    window.addEventListener('pointercancel', (e) => {
+      // Only clear touch pointer map on system cancel; commit any in-progress stroke so lines aren't lost
+      if (e.pointerType === 'touch') {
+        gesture.activePointers.delete(e.pointerId);
+        if (gesture.activePointers.size === 0) {
+          gesture.mode = 'none';
+          gesture.threeFingerTriggered = false;
+        }
+      }
+      if (state.isDrawing && state.currentStroke && e.pointerId === gesture.activeStrokePointerId) {
+        handlePointerEnd(e);
+      }
+    });
+
+    /**
+     * Update Pen Size Preview Dot & Label
+     */
+    function updateSizePreview() {
+      dom.penSizeLabel.textContent = `${state.size}px`;
+      const visualSize = Math.min(24, Math.max(2, state.size));
+      dom.sizePreviewDot.style.width = `${visualSize}px`;
+      dom.sizePreviewDot.style.height = `${visualSize}px`;
+      dom.sizePreviewDot.style.backgroundColor = state.tool === 'eraser' ? '#a1a1aa' : state.color;
+      dom.sizePreviewDot.style.opacity = state.tool === 'highlighter' ? '0.5' : '1';
+    }
+
+    /**
+     * Select Active Tool ('pen' | 'highlighter' | 'eraser')
+     */
+    function selectTool(toolName) {
+      state.tool = toolName;
+      dom.toolBtns.forEach(btn => {
+        const isActive = btn.dataset.tool === toolName;
+        btn.classList.toggle('bg-blue-600/35', isActive);
+        btn.classList.toggle('ring-1', isActive);
+        btn.classList.toggle('ring-blue-400/60', isActive);
+        btn.classList.toggle('text-white', isActive);
+        btn.classList.toggle('bg-transparent', !isActive);
+        btn.classList.toggle('text-zinc-300', !isActive);
+        btn.classList.toggle('hover:bg-white/10', !isActive);
+      });
+
+      // Automatically switch to yellow if user clicks highlighter while black is selected for better UX
+      if (toolName === 'highlighter' && state.color === '#111827') {
+        selectColor('#facc15');
+      }
+      updateSizePreview();
+    }
+
+    /**
+     * Select Active Color
+     */
+    function selectColor(hexColor) {
+      state.color = hexColor;
+      dom.customColorPicker.value = hexColor;
+
+      dom.colorSwatches.forEach(swatch => {
+        const match = swatch.dataset.color.toLowerCase() === hexColor.toLowerCase();
+        swatch.classList.toggle('ring-2', match);
+        swatch.classList.toggle('ring-white', match);
+        swatch.classList.toggle('ring-offset-2', match);
+        swatch.classList.toggle('ring-offset-zinc-800', match);
+        swatch.classList.toggle('scale-110', match);
+      });
+
+      if (state.tool === 'eraser') {
+        selectTool('pen');
+      } else {
+        updateSizePreview();
+      }
+    }
+
+    // Tool Buttons Event Listeners
+    dom.toolBtns.forEach(btn => {
+      btn.addEventListener('click', () => selectTool(btn.dataset.tool));
+    });
+
+    // Color Swatches Event Listeners
+    dom.colorSwatches.forEach(swatch => {
+      swatch.addEventListener('click', () => selectColor(swatch.dataset.color));
+    });
+
+    dom.customColorPicker.addEventListener('input', (e) => {
+      selectColor(e.target.value);
+    });
+
+    // Pen Size Slider
+    dom.penSizeSlider.addEventListener('input', (e) => {
+      state.size = parseInt(e.target.value, 10);
+      updateSizePreview();
+    });
 
     // Undo / Redo / Clear Page
     function undo() {
@@ -1047,7 +1222,6 @@
       state.pageRedoStacks[state.currentPage].push(strokes.pop());
       redrawAnnotations();
       updateNavUI();
-      saveSessionToStorage();
     }
 
     function redo() {
@@ -1059,7 +1233,6 @@
       state.pageStrokes[state.currentPage].push(redoStack.pop());
       redrawAnnotations();
       updateNavUI();
-      saveSessionToStorage();
     }
 
     dom.btnUndo.addEventListener('click', undo);
@@ -1089,7 +1262,6 @@
         }
         redrawAnnotations();
         updateNavUI();
-        saveSessionToStorage();
         showToast('Page annotations cleared.', 'info');
       }
       dom.confirmModal.classList.add('hidden');
@@ -1097,37 +1269,55 @@
 
     // Keyboard Shortcuts (Ctrl+Z / Ctrl+Y / H for Toolbar / F for Fullscreen)
     window.addEventListener('keydown', (e) => {
-      const tag = document.activeElement?.tagName?.toLowerCase();
-      const isTyping = tag === 'input' || tag === 'textarea';
+      // Ignore shortcuts while typing in URL input
+      if (document.activeElement === dom.pdfUrlInput) return;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
-        if (isTyping) return;
+      if (e.key.toLowerCase() === 'h' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        if (e.shiftKey) {
-          redo();
-        } else {
-          undo();
-        }
+        setToolbarHidden(!state.toolbarHidden);
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
-        if (isTyping) return;
-        e.preventDefault();
-        redo();
-        return;
-      }
-
-      if (!isTyping && e.key.toLowerCase() === 'h') {
-        e.preventDefault();
-        setToolbarHidden(!state.toolbarHidden, false);
-        return;
-      }
-
-      if (!isTyping && e.key.toLowerCase() === 'f') {
+      if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         toggleFullscreen();
+        return;
       }
+
+      if (!state.pdfDoc) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        redo();
+      }
+    });
+
+    // Toolbar Hide/Show & Fullscreen Event Listeners
+    dom.btnHideToolbar.addEventListener('click', () => setToolbarHidden(true));
+    dom.btnShowToolbar.addEventListener('click', () => setToolbarHidden(false));
+    dom.btnFullscreen.addEventListener('click', toggleFullscreen);
+    dom.btnHudExitFs.addEventListener('click', toggleFullscreen);
+    document.addEventListener('fullscreenchange', syncFloatingHud);
+
+    // Load PDF from URL Modal Event Listeners
+    function openUrlModal() {
+      dom.urlModal.classList.remove('hidden');
+      dom.pdfUrlInput.focus();
+    }
+    dom.btnOpenUrlModal.addEventListener('click', openUrlModal);
+    dom.btnEmptyUrl.addEventListener('click', openUrlModal);
+    dom.btnCancelUrl.addEventListener('click', () => dom.urlModal.classList.add('hidden'));
+    dom.btnFillSampleUrl.addEventListener('click', () => {
+      dom.pdfUrlInput.value = 'https://raw.githubusercontent.com/mozilla/pdf.js/ba2edeae/web/compressed.tracemonkey-pldi-09.pdf';
+    });
+    dom.urlLoadForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const url = dom.pdfUrlInput.value;
+      dom.urlModal.classList.add('hidden');
+      await loadPdfFromUrl(url);
     });
 
     // Page Navigation & Zoom Controls
@@ -1135,7 +1325,6 @@
       if (state.currentPage > 1) {
         state.currentPage--;
         await renderCurrentPage();
-        saveSessionToStorage();
       }
     });
 
@@ -1143,132 +1332,72 @@
       if (state.currentPage < state.totalPages) {
         state.currentPage++;
         await renderCurrentPage();
-        saveSessionToStorage();
       }
     });
 
     dom.btnZoomIn.addEventListener('click', async () => {
       state.scale = Math.min(3.0, Math.round((state.scale + 0.2) * 100) / 100);
       await renderCurrentPage();
-      saveSessionToStorage();
     });
 
     dom.btnZoomOut.addEventListener('click', async () => {
       state.scale = Math.max(0.4, Math.round((state.scale - 0.2) * 100) / 100);
       await renderCurrentPage();
-      saveSessionToStorage();
     });
 
-    dom.btnFitWidth.addEventListener('click', async () => {
-      await fitPageToWidth();
-      saveSessionToStorage();
-    });
+    dom.btnFitWidth.addEventListener('click', fitPageToWidth);
 
     // File Input & Drag-and-Drop Handlers
-    dom.btnOpenFile.addEventListener('click', () => dom.fileInput.click());
-    dom.btnEmptyOpen.addEventListener('click', () => dom.fileInput.click());
-
     dom.fileInput.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
-      try {
-        const buffer = await file.arrayBuffer();
-        await loadPdfFromBytes(buffer, file.name, null);
-      } catch (err) {
-        console.error('File read error:', err);
-        showToast('Failed to read selected file.', 'error');
-      } finally {
-        e.target.value = '';
-      }
+      const arrayBuffer = await file.arrayBuffer();
+      await loadPdfFromBytes(arrayBuffer, file.name);
+      dom.fileInput.value = '';
     });
 
-    // Drag and Drop onto Workspace
-    dom.workspace.addEventListener('dragover', (e) => {
+    dom.btnSamplePdf.addEventListener('click', loadSamplePdf);
+    dom.btnEmptySample.addEventListener('click', loadSamplePdf);
+
+    let dragCounter = 0;
+    window.addEventListener('dragenter', (e) => {
       e.preventDefault();
+      dragCounter++;
       dom.dropOverlay.classList.remove('hidden');
     });
 
-    dom.workspace.addEventListener('dragleave', (e) => {
-      if (!dom.workspace.contains(e.relatedTarget)) {
+    window.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      dragCounter--;
+      if (dragCounter <= 0) {
+        dragCounter = 0;
         dom.dropOverlay.classList.add('hidden');
       }
     });
 
-    dom.workspace.addEventListener('drop', async (e) => {
+    window.addEventListener('dragover', (e) => {
       e.preventDefault();
+    });
+
+    window.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dragCounter = 0;
       dom.dropOverlay.classList.add('hidden');
+
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;
       if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-        showToast('Please drop a valid PDF file.', 'error');
+        showToast('Please drop a valid .pdf file.', 'error');
         return;
       }
-      try {
-        const buffer = await file.arrayBuffer();
-        await loadPdfFromBytes(buffer, file.name, null);
-      } catch (err) {
-        console.error('Drop read error:', err);
-        showToast('Failed to read dropped PDF.', 'error');
-      }
+
+      const arrayBuffer = await file.arrayBuffer();
+      await loadPdfFromBytes(arrayBuffer, file.name);
     });
 
-    // Sample PDF Generator (creates a multi-page sample PDF in memory with pdf-lib)
-    async function generateSamplePdf() {
-      try {
-        const lib = await ensurePdfLibLoaded();
-        if (!lib) {
-          showToast('PDF library could not be loaded to generate sample PDF.', 'error');
-          return;
-        }
-        const { PDFDocument, rgb, StandardFonts } = lib;
-        const pdfDoc = await PDFDocument.create();
-        const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-        const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-
-        const page1 = pdfDoc.addPage([612, 792]);
-        page1.drawRectangle({ x: 0, y: 712, width: 612, height: 80, color: rgb(0.11, 0.14, 0.23) });
-        page1.drawText('SAMPLE ENGINEERING & DESIGN SHEET', {
-          x: 42, y: 745, size: 18, font: fontBold, color: rgb(1, 1, 1)
-        });
-        page1.drawText('Page 1 of 2 — Use Pen, Highlighter, or Eraser to annotate directly on this page.', {
-          x: 42, y: 675, size: 12, font: fontRegular, color: rgb(0.25, 0.25, 0.3)
-        });
-        page1.drawRectangle({
-          x: 42, y: 420, width: 528, height: 220,
-          borderColor: rgb(0.7, 0.75, 0.85), borderWidth: 1.5, color: rgb(0.97, 0.98, 1)
-        });
-        page1.drawText('Sketch / Markup Zone A', {
-          x: 60, y: 612, size: 13, font: fontBold, color: rgb(0.3, 0.35, 0.45)
-        });
-
-        const page2 = pdfDoc.addPage([612, 792]);
-        page2.drawRectangle({ x: 0, y: 712, width: 612, height: 80, color: rgb(0.06, 0.35, 0.32) });
-        page2.drawText('PROJECT REVIEW CHECKLIST — PAGE 2', {
-          x: 42, y: 745, size: 18, font: fontBold, color: rgb(1, 1, 1)
-        });
-        const items = [
-          '[  ] Verify layout margins and typography alignment',
-          '[  ] Highlight key sections requiring stakeholder sign-off',
-          '[  ] Add handwritten notes or corrections before exporting'
-        ];
-        items.forEach((line, idx) => {
-          page2.drawText(line, {
-            x: 50, y: 650 - idx * 36, size: 13, font: fontRegular, color: rgb(0.18, 0.2, 0.24)
-          });
-        });
-
-        const bytes = await pdfDoc.save();
-        await loadPdfFromBytes(bytes.buffer, 'sample-worksheet.pdf', null);
-      } catch (err) {
-        console.error('Sample PDF error:', err);
-        showToast('Could not generate sample PDF.', 'error');
-      }
-    }
-
-    dom.btnSamplePdf.addEventListener('click', generateSamplePdf);
-    dom.btnEmptySample.addEventListener('click', generateSamplePdf);
-
-    // Export Current Page as PNG
+    /**
+     * Export Current Annotated Page as PNG
+     */
     dom.btnExportPng.addEventListener('click', () => {
       if (!state.pdfDoc) return;
       try {
@@ -1276,106 +1405,63 @@
         exportCanvas.width = dom.pdfCanvas.width;
         exportCanvas.height = dom.pdfCanvas.height;
         const ctx = exportCanvas.getContext('2d');
+
+        // Composite PDF layer + drawing overlay layer
         ctx.drawImage(dom.pdfCanvas, 0, 0);
         ctx.drawImage(dom.drawCanvas, 0, 0);
 
-        exportCanvas.toBlob((blob) => {
-          if (!blob) {
-            showToast('Failed to export PNG.', 'error');
-            return;
-          }
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `${state.fileName.replace(/\.pdf$/i, '')}-page-${state.currentPage}.png`;
-          a.click();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-          showToast(`Exported Page ${state.currentPage} as PNG`, 'success');
-        }, 'image/png');
+        const dataUrl = exportCanvas.toDataURL('image/png');
+        const link = document.createElement('a');
+        link.download = `${state.fileName.replace(/\.pdf$/i, '')}-page-${state.currentPage}.png`;
+        link.href = dataUrl;
+        link.click();
+
+        showToast(`Downloaded Page ${state.currentPage} as PNG!`, 'success');
       } catch (err) {
-        console.error('PNG export error:', err);
-        showToast('Error exporting PNG.', 'error');
+        console.error(err);
+        showToast('Failed to export PNG.', 'error');
       }
     });
 
-    // Export Full PDF with Annotations Merged via pdf-lib
+    /**
+     * Export Entire Multi-Page Annotated PDF using pdf-lib
+     */
     dom.btnExportPdf.addEventListener('click', async () => {
       if (!state.pdfDoc) return;
       if (!state.rawPdfBytes) {
-        showToast('Multi-page PDF export requires a local or CORS-accessible PDF. Use PNG export for this URL.', 'info');
+        showToast('CORS prevented raw PDF download from this URL—use PNG export or load a local PDF.', 'error');
         return;
       }
 
       try {
-        const lib = await ensurePdfLibLoaded();
-        if (!lib) {
-          showToast('PDF library could not be loaded for PDF export.', 'error');
-          return;
-        }
-        showToast('Rendering annotated pages into PDF...', 'info');
-        const { PDFDocument } = lib;
-        const pdfDoc = await PDFDocument.load(state.rawPdfBytes.slice(0));
-        const pages = pdfDoc.getPages();
+        showToast('Building annotated PDF...', 'info');
+        const { PDFDocument } = PDFLib;
+        const pdfDocOut = await PDFDocument.load(state.rawPdfBytes);
+        const pages = pdfDocOut.getPages();
 
-        for (let i = 0; i < pages.length; i++) {
-          const pageNum = i + 1;
+        for (let pageNum = 1; pageNum <= pages.length; pageNum++) {
           const strokes = state.pageStrokes[pageNum];
           if (!strokes || strokes.length === 0) continue;
 
-          const pdfPage = pages[i];
+          const pdfPage = pages[pageNum - 1];
           const { width, height } = pdfPage.getSize();
 
-          // Render strokes onto an offscreen canvas matching PDF page aspect ratio at 2x resolution
+          // Render transparent overlay at 2x resolution for crisp print quality
           const renderScale = 2;
           const offscreen = document.createElement('canvas');
           offscreen.width = Math.round(width * renderScale);
           offscreen.height = Math.round(height * renderScale);
-          const octx = offscreen.getContext('2d');
+          const offCtx = offscreen.getContext('2d');
 
           for (const stroke of strokes) {
-            if (!stroke.points || stroke.points.length === 0) continue;
-            octx.save();
-            octx.lineCap = 'round';
-            octx.lineJoin = 'round';
-
-            if (stroke.tool === 'eraser') {
-              octx.globalCompositeOperation = 'destination-out';
-              octx.strokeStyle = 'rgba(0,0,0,1)';
-              octx.lineWidth = stroke.size * renderScale * 1.6;
-              octx.globalAlpha = 1;
-            } else if (stroke.tool === 'highlighter') {
-              octx.globalCompositeOperation = 'source-over';
-              octx.strokeStyle = stroke.color;
-              octx.lineWidth = stroke.size * renderScale * 3.2;
-              octx.globalAlpha = 0.35;
-            } else {
-              octx.globalCompositeOperation = 'source-over';
-              octx.strokeStyle = stroke.color;
-              octx.lineWidth = stroke.size * renderScale;
-              octx.globalAlpha = 1;
-            }
-
-            octx.beginPath();
-            const first = stroke.points[0];
-            octx.moveTo(first.x * offscreen.width, first.y * offscreen.height);
-
-            if (stroke.points.length === 1) {
-              octx.lineTo(first.x * offscreen.width + 0.01, first.y * offscreen.height + 0.01);
-            } else {
-              for (let p = 1; p < stroke.points.length; p++) {
-                const pt = stroke.points[p];
-                octx.lineTo(pt.x * offscreen.width, pt.y * offscreen.height);
-              }
-            }
-            octx.stroke();
-            octx.restore();
+            renderStrokeToContext(offCtx, stroke, offscreen.width, offscreen.height, renderScale);
           }
 
           const pngDataUrl = offscreen.toDataURL('image/png');
           const pngBytes = await fetch(pngDataUrl).then(res => res.arrayBuffer());
-          const embeddedImage = await pdfDoc.embedPng(pngBytes);
+          const embeddedPng = await pdfDocOut.embedPng(pngBytes);
 
-          pdfPage.drawImage(embeddedImage, {
+          pdfPage.drawImage(embeddedPng, {
             x: 0,
             y: 0,
             width: width,
@@ -1383,43 +1469,25 @@
           });
         }
 
-        const mergedPdfBytes = await pdfDoc.save();
-        const blob = new Blob([mergedPdfBytes], { type: 'application/pdf' });
+        const savedBytes = await pdfDocOut.save();
+        const blob = new Blob([savedBytes], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = state.fileName;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        showToast('Exported annotated PDF successfully!', 'success');
+
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = state.fileName;
+        link.click();
+
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast('Annotated PDF downloaded!', 'success');
       } catch (err) {
-        console.error('PDF export error:', err);
-        showToast('Failed to export annotated PDF.', 'error');
+        console.error(err);
+        showToast('Failed to export PDF.', 'error');
       }
     });
 
-    // Re-fit on window resize if no explicit zoom was overridden or keep clean layout
-    let resizeTimeout;
-    window.addEventListener('resize', () => {
-      clearTimeout(resizeTimeout);
-      resizeTimeout = setTimeout(() => {
-        if (state.pdfDoc) {
-          renderCurrentPage();
-        }
-      }, 200);
-    });
-
-    // Initialize UI preview dot and restore last opened PDF + drawings if saved
+    // Initialize UI preview dot
     updateSizePreview();
-    async function initSession() {
-      try {
-        await ensurePdfJsLoaded();
-        await loadSavedSession();
-      } catch (err) {
-        console.warn('Initialization notice:', err);
-      }
-    }
-    initSession();
   </script>
 </body>
 </html>
